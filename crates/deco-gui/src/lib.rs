@@ -7,6 +7,7 @@
 //! those cells in pixels and draws them with the GPU.
 //!
 //! - [`keys`] converts window key events into chords.
+//! - [`font`] chooses the face `editor.fontFamily` names.
 //! - [`mod@grid`] places a frame's cells in pixels. It is a pure function of the
 //!   frame and the font measurements, so it is tested in CI on a machine with
 //!   no GPU.
@@ -15,6 +16,7 @@
 //!   the only part that needs a display.
 
 pub mod app;
+pub mod font;
 pub mod grid;
 pub mod keys;
 pub mod quads;

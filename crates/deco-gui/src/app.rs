@@ -15,9 +15,8 @@ use deco_theme::Rgba;
 use deco_tui::mouse::{Action, Button, Mouse};
 use deco_tui::{Driver, Flow, Options, RemoteSession};
 use glyphon::{
-    Attrs, Buffer as TextBuffer, Cache, Color, Family, FontSystem, Metrics as TextMetrics,
-    Resolution, Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer,
-    Viewport,
+    Attrs, Buffer as TextBuffer, Cache, Color, FontSystem, Metrics as TextMetrics, Resolution,
+    Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
@@ -25,6 +24,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
+use crate::font::FamilyName;
 use crate::grid::{Grid, Metrics};
 use crate::keys::chord_from_event;
 
@@ -37,19 +37,38 @@ fn to_glyphon(color: Rgba) -> Color {
 /// Measured on `M`, whose advance equals every other glyph's in a monospace
 /// face. Returns zero when nothing was shaped, which
 /// [`Metrics::with_cell_width`] ignores.
-fn measure_advance(font_system: &mut FontSystem, family: &str, metrics: Metrics) -> f32 {
+fn measure_advance(font_system: &mut FontSystem, family: &FamilyName, metrics: Metrics) -> f32 {
     let mut buffer = TextBuffer::new(
         font_system,
         TextMetrics::new(metrics.font_size, metrics.line_height),
     );
     let mut buffer = buffer.borrow_with(font_system);
-    let attrs = Attrs::new().family(Family::Name(family));
+    let attrs = Attrs::new().family(family.as_family());
     buffer.set_text("M", &attrs, Shaping::Advanced, None);
     buffer
         .layout_runs()
         .next()
         .and_then(|run| run.glyphs.first())
         .map_or(0.0, |glyph| glyph.w)
+}
+
+/// A text buffer holding `text`, shaped and laid out.
+///
+/// cosmic-text 0.19 only marks a buffer's text as changed; it shapes and lays
+/// out on the next call that needs the result. glyphon's `prepare` reads the
+/// laid-out lines without making that call, so a buffer that is not shaped
+/// here draws nothing.
+fn shaped_buffer(
+    font_system: &mut FontSystem,
+    text: &str,
+    attrs: &Attrs<'_>,
+    metrics: TextMetrics,
+) -> TextBuffer {
+    let mut buffer = TextBuffer::new(font_system, metrics);
+    let mut shaped = buffer.borrow_with(font_system);
+    shaped.set_text(text, attrs, Shaping::Advanced, None);
+    shaped.shape_until_scroll(false);
+    buffer
 }
 
 /// Everything that only exists once a window and device are available.
@@ -66,6 +85,10 @@ struct Gpu {
     renderer: TextRenderer,
     /// Draws the filled rectangles under the text.
     quads: crate::quads::QuadRenderer,
+    /// `editor.fontFamily` as last read, and the family chosen from it.
+    /// Choosing searches the installed faces, so it is repeated only when the
+    /// setting changes.
+    family: Option<(String, FamilyName)>,
     /// The last measured cell width, with the family and size it was
     /// measured for. Measuring shapes text, so it is repeated only when
     /// either changes.
@@ -134,6 +157,7 @@ impl Gpu {
             atlas,
             renderer,
             quads,
+            family: None,
             advance: None,
         })
     }
@@ -141,16 +165,31 @@ impl Gpu {
     /// The metrics for `session`, with the cell width measured from the font.
     fn metrics(&mut self, session: &Session) -> Metrics {
         let estimate = Metrics::from_session(session, self.window.scale_factor() as f32);
-        let family = &session.document.settings.font_family;
+        let setting = &session.document.settings.font_family;
         let measured = match &self.advance {
-            Some((known, size, width)) if known == family && *size == estimate.font_size => *width,
+            Some((known, size, width)) if known == setting && *size == estimate.font_size => *width,
             _ => {
-                let width = measure_advance(&mut self.font_system, family, estimate);
-                self.advance = Some((family.clone(), estimate.font_size, width));
+                let family = self.family(setting);
+                let width = measure_advance(&mut self.font_system, &family, estimate);
+                self.advance = Some((setting.clone(), estimate.font_size, width));
                 width
             }
         };
         estimate.with_cell_width(measured)
+    }
+
+    /// The family `setting` (`editor.fontFamily`) chooses.
+    fn family(&mut self, setting: &str) -> FamilyName {
+        match &self.family {
+            Some((known, family)) if known == setting => family.clone(),
+            _ => {
+                let font_system = &self.font_system;
+                let family =
+                    crate::font::choose(setting, |name| crate::font::installed(font_system, name));
+                self.family = Some((setting.to_string(), family.clone()));
+                family
+            }
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -160,28 +199,22 @@ impl Gpu {
     }
 
     /// Draws one frame: `grid`, which [`crate::grid::grid`] placed.
-    fn draw(&mut self, grid: &Grid, family: &str, metrics: Metrics) -> Result<()> {
+    fn draw(&mut self, grid: &Grid, family: &FamilyName, metrics: Metrics) -> Result<()> {
         let width = self.config.width as f32;
         let height = self.config.height as f32;
 
         // One glyphon buffer per run. Runs are bounded by the window's cells,
         // so this stays small however large the file is.
         let text_metrics = TextMetrics::new(metrics.font_size, metrics.line_height);
-        let attrs = Attrs::new().family(Family::Name(family));
+        let attrs = Attrs::new().family(family.as_family());
         let mut buffers: Vec<(TextBuffer, f32, f32, Color)> = Vec::with_capacity(grid.runs.len());
         for run in &grid.runs {
-            let mut buffer = TextBuffer::new(&mut self.font_system, text_metrics);
             let attrs = if run.italic {
                 attrs.clone().style(Style::Italic)
             } else {
                 attrs.clone()
             };
-            buffer.borrow_with(&mut self.font_system).set_text(
-                &run.text,
-                &attrs,
-                Shaping::Advanced,
-                None,
-            );
+            let buffer = shaped_buffer(&mut self.font_system, &run.text, &attrs, text_metrics);
             buffers.push((buffer, run.x, run.y, to_glyphon(run.fg)));
         }
 
@@ -553,7 +586,7 @@ impl App<'_> {
             .unwrap_or(Rgba::BLACK);
         let caret = crate::grid::caret_for(self.session);
         let grid = crate::grid::grid(&frame, metrics, background, Some(caret));
-        let family = self.session.document.settings.font_family.clone();
+        let family = gpu.family(&self.session.document.settings.font_family);
         gpu.window
             .set_title(&format!("{} — deco", self.session.document.title()));
         if let Err(error) = gpu.draw(&grid, &family, metrics) {
@@ -610,6 +643,19 @@ pub fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_run_is_laid_out_before_glyphon_reads_it() {
+        let mut font_system = FontSystem::new();
+        let buffer = shaped_buffer(
+            &mut font_system,
+            "hello",
+            &Attrs::new(),
+            TextMetrics::new(14.0, 19.0),
+        );
+        // Read without a font system, as glyphon reads it.
+        assert!(buffer.layout_runs().next().is_some());
+    }
 
     #[test]
     fn colours_are_converted_for_glyphon() {
