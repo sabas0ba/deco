@@ -26,13 +26,16 @@ name: CI
 #                                  extension host. These are the per-commit
 #                                  regression checks.
 #
-#   a merge to main                `test` alone. Actions runs a pull request's
-#                                  jobs against the merge of the head and the
-#                                  base, so `check` has already run on this
-#                                  tree. The tests detect the remaining case:
-#                                  main changed after that run and the two
-#                                  changes conflict semantically without a
-#                                  merge conflict.
+#   a merge to main                `test` and `gui-check`. Actions runs a pull
+#                                  request's jobs against the merge of the
+#                                  head and the base, so `check` has already
+#                                  run on this tree. The tests detect the
+#                                  remaining case: main changed after that run
+#                                  and the two changes conflict semantically
+#                                  without a merge conflict. `gui-check` runs
+#                                  the GPU frontend on a virtual display, which
+#                                  is too slow for every push to a pull
+#                                  request.
 #
 #   daily, on main                 `cross`, `cross-build`, `msrv` and
 #                                  `supply-chain`. None of these depends on
@@ -45,9 +48,9 @@ name: CI
 #                                  frequent enough for all four, and `ci:full`
 #                                  runs them on a branch that needs them.
 #
-#   a pull request labelled        everything above, plus `test-platforms` and
-#   `ci:full`, or a manual         `cross-build-platforms` on real macOS and
-#   `workflow_dispatch`            Windows runners.
+#   a pull request labelled        everything above, plus `gui-check`,
+#   `ci:full`, or a manual         `test-platforms` and `cross-build-platforms`
+#   `workflow_dispatch`            on real macOS and Windows runners.
 #
 #   a release tag                  everything except the two packaging jobs,
 #                                  `cross-build` and `cross-build-platforms`.
@@ -202,6 +205,42 @@ jobs:
       # against the real host. This is the only test of the two together, and
       # the only job with Node installed.
       - run: cargo xtask host-test
+
+  # On a merge to main, on `ci:full`, and on demand. The GPU frontend on a
+  # virtual display in a container (`cargo xtask gui-check`, docs/testing.md).
+  # Software rendering makes it slower than `test`, and it covers the GPU
+  # frontend's drawing, which changes less often than the editor, so it is
+  # not run on every push to a pull request.
+  gui-check:
+    name: GPU frontend in a container
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/main')
+      || github.event_name == 'workflow_dispatch'
+      || (contains(github.event.pull_request.labels.*.name, 'ci:full')
+          && (github.event.action != 'labeled'
+              || github.event.label.name == 'ci:full'))
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772 # master
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: gui-check
+      - name: Install GUI build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-dev libxkbcommon-dev
+      - run: cargo xtask gui-check
+      # The screenshots and logs, including on failure, which is when they
+      # are needed.
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        if: always()
+        with:
+          name: gui-check
+          path: target/gui-check
+          retention-days: 14
 
   # Daily on main, and on demand. Checks Windows and macOS from a Linux runner.
   #

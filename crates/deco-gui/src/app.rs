@@ -351,6 +351,8 @@ struct App<'a> {
     /// Wheel movement in rows not yet reported, from a touchpad that scrolls
     /// by pixels.
     wheel_rows: f32,
+    /// Where to state what each frame drew, when a harness asked for it.
+    report: Option<crate::report::Report>,
 }
 
 impl App<'_> {
@@ -592,6 +594,11 @@ impl App<'_> {
         if let Err(error) = gpu.draw(&grid, &family, metrics) {
             self.error = Some(error);
             event_loop.exit();
+            return;
+        }
+        if let Some(report) = self.report.as_mut() {
+            let size = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
+            report.frame_drawn(metrics, size);
         }
     }
 }
@@ -626,6 +633,7 @@ pub fn run(
         held: None,
         last_cell: None,
         wheel_rows: 0.0,
+        report: crate::report::Report::from_env(),
     };
     let ran = event_loop
         .run_app(&mut app)

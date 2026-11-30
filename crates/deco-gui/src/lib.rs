@@ -14,12 +14,15 @@
 //! - [`quads`] turns rectangles into vertices and draws them.
 //! - [`app`] owns the winit event loop and the wgpu/glyphon device work, and is
 //!   the only part that needs a display.
+//! - [`report`] writes what each frame drew to a file, for a harness that
+//!   drives the window from outside (`cargo xtask gui-check`).
 
 pub mod app;
 pub mod font;
 pub mod grid;
 pub mod keys;
 pub mod quads;
+pub mod report;
 
 pub use app::run;
 pub use grid::{grid, Grid, Metrics, Quad, Rect};
