@@ -11,12 +11,14 @@
 //! $ cargo xtask dist                                # package for this machine
 //! $ cargo xtask dist --target aarch64-apple-darwin  # …or for another target
 //! $ cargo xtask docs                                # regenerate the docs images
+//! $ cargo xtask gui-check                           # the GPU frontend in a container
 //! ```
 
 mod commitlint;
 mod cross;
 mod dist;
 mod docs;
+mod gui_check;
 mod release;
 mod wine_tar;
 
@@ -109,6 +111,37 @@ enum Command {
         #[arg(long)]
         range: Option<String>,
     },
+    /// Run the GPU frontend on a virtual display in a container, drive it with
+    /// the scenarios in `xtask/gui-check/scenarios`, and write screenshots and
+    /// logs to `target/gui-check`.
+    ///
+    /// Needs Docker. Builds `deco` with the `gui` feature unless `--deco` is
+    /// given, and builds the image in `xtask/gui-check` the first time.
+    GuiCheck {
+        /// Scenarios to run, by directory name. Defaults to all of them.
+        scenarios: Vec<String>,
+        /// Run this `deco` binary instead of building one.
+        #[arg(long)]
+        deco: Option<PathBuf>,
+        /// Registry path the Debian base image is pulled from. A mirror of
+        /// Docker Hub's official images, such as `mirror.gcr.io/library`,
+        /// serves the same digest.
+        #[arg(long, default_value = "docker.io/library")]
+        registry: String,
+        /// Network for `docker build`, e.g. `host`.
+        #[arg(long)]
+        build_network: Option<String>,
+    },
+    /// The part of `gui-check` that runs inside the container.
+    #[command(hide = true)]
+    GuiCheckDrive {
+        #[arg(long)]
+        scenario: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        deco: PathBuf,
+    },
 }
 
 fn main() -> Result<()> {
@@ -155,6 +188,26 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Commitlint { range } => commit_lint(&root, range.as_deref()),
+        Command::GuiCheck {
+            scenarios,
+            deco,
+            registry,
+            build_network,
+        } => gui_check::run(
+            &root,
+            &gui_check::Options {
+                scenarios,
+                deco: deco
+                    .map(|path| absolute(&std::env::current_dir().unwrap_or(root.clone()), &path)),
+                registry,
+                build_network,
+            },
+        ),
+        Command::GuiCheckDrive {
+            scenario,
+            out,
+            deco,
+        } => gui_check::drive(&scenario, &out, &deco),
     }
 }
 

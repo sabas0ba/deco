@@ -91,3 +91,49 @@ The scenarios above deliberately disabled language servers and left remote sessi
 - **A refused server is not mentioned when the user has one of their own.** `Lsp::attach` collected refusals and reported them after the loop, but the loop returns as soon as a trusted candidate starts, so refusals were reported only when no other candidate was available. Fixed: refusals are reported before any candidate is tried, and they go into the problem list, so `attach` running on every tab switch does not repeat them.
 - **Save-as in a remote session renames the document to a local path**, and every later save then asks the server to write that path, outside the workspace it serves. Fixed: the entered name is interpreted on the remote environment and the write goes through the connection.
 - **Revert in a remote session reads this machine**, at the remote environment's relative path. Fixed: it also reads through the connection.
+
+## The GPU frontend in a container
+
+The scenarios above drive `deco_tui::Driver` and read the frame it renders. They do not open a window, so they cannot detect a defect in how the GPU frontend draws that frame. `cargo xtask gui-check` covers that part: it runs the real `deco --frontend gui` binary on a virtual display in a container, sends it pointer and key events, and records what the window shows.
+
+```console
+$ cargo xtask gui-check                 # every scenario in xtask/gui-check/scenarios
+$ cargo xtask gui-check smoke           # one scenario
+$ cargo xtask gui-check --deco path/to/deco
+$ WGPU_BACKEND=gl cargo xtask gui-check # Mesa's OpenGL driver instead of its Vulkan one
+```
+
+It needs Docker and nothing else on the host. It builds `deco` with the `gui` feature, builds the image in [`xtask/gui-check`](../xtask/gui-check/Dockerfile) the first time, and runs one container per scenario. Only build output enters the container: the `deco` binary, the `xtask` binary that drives it, and the scenario directory, all mounted read-only. The container has no network, no capabilities and a read-only root filesystem, and runs as an unprivileged user.
+
+The output for each scenario is in `target/gui-check/<scenario>/`:
+
+| File | Contents |
+| --- | --- |
+| `NN-name.png` | Each `shot` step, cut to the window |
+| `workspace/` | The workspace as the editor left it, including saved files |
+| `steps.log` | Each step, and the frame the editor had drawn after it; the first line gives the grid and cell size |
+| `deco.log`, `xvfb.log` | The two programs' output |
+| `result.txt` | `passed`, or one failure a line |
+
+A scenario is a directory with a `scenario` file and an optional `workspace/` directory. The file is one step a line: `open` with the editor's arguments, then `shot`, `click`, `double-click`, `drag`, `scroll`, `key`, `type`, `wait`, `expect` and `quit`. [`xtask/src/gui_check/scenario.rs`](../xtask/src/gui_check/scenario.rs) describes each step. Cells are counted as the renderer counts them, from 0 at the top left of the window. The editor states its cell size and frame count in the file `DECO_GUI_REPORT` names (`deco_gui::report`), so the driver converts cells to pixels with the font the container has, and after each input waits until the editor stops drawing instead of sleeping a fixed time.
+
+### The image
+
+The image is Debian 13 with Xvfb, Mesa's software Vulkan and OpenGL drivers (lavapipe and llvmpipe), the X client libraries winit loads, DejaVu fonts and xdotool. Screenshots are read from Xvfb's framebuffer file (`-fbdir`) and encoded as PNG by the driver, so the image has no screenshot tool.
+
+It is reproducible: the base image is pinned by digest, apt installs from a fixed instant of [snapshot.debian.org](https://snapshot.debian.org/) ([`snapshot.sources`](../xtask/gui-check/snapshot.sources)), and each package is installed at a stated version. The image's tag is a hash of those two files, so editing either builds a new image and leaves the old one unused. To update, choose a newer instant at least seven days old, change both URIs, and change the versions to those in the new snapshot; `apt-get install` fails if a stated version is not there. Remove old images with `docker image rm deco-gui-check:<tag>`.
+
+Where Docker Hub refuses anonymous pulls, `--registry mirror.gcr.io/library` pulls the same digest from Google's mirror of Docker Hub's official images. Where the default bridge network cannot reach the Debian snapshot, `--build-network host` builds on the host's network.
+
+Xvfb in Debian 13 (`xorg-server 2:21.1.16-1.3+deb13u4`) has open advisories, as listed by the [Debian security tracker](https://security-tracker.debian.org/tracker/source-package/xorg-server) in November 2026: CVE-2023-5574 (postponed by Debian), CVE-2026-88812, CVE-2026-93515 to 93521, CVE-2026-93523, CVE-2026-93524, CVE-2026-93536, CVE-2026-109091 to 109096, CVE-2026-109903 and CVE-2026-109904. All but CVE-2023-5574 are fixed in Debian unstable. Each requires an X client that sends malformed requests. The only clients in the container are the editor under test and xdotool, and the container's restrictions above apply.
+
+### When it runs in CI
+
+The `gui-check` job runs on a merge to main, on a pull request labelled `ci:full`, and on a manual run. Software rendering makes it slower than the other Linux jobs, and the defects it detects are in the GPU frontend, which changes less often than the editor. The output directory is uploaded as an artifact whether or not the job passes.
+
+### What it found
+
+The first run found two defects that every test above passed with:
+
+- **The window drew no text.** cosmic-text 0.19 shapes a buffer lazily, on the next call that needs the result, and glyphon's `prepare` reads the laid-out lines without making that call. Every run was skipped, so the window showed backgrounds and the caret only. Fixed: the frontend shapes each buffer before handing it to glyphon.
+- **The default font was proportional.** `editor.fontFamily` defaults to `monospace`, a generic family, but it was passed to the font system as the name of an installed font. No font has that name, so the first face found was used, usually a proportional one, and text drifted from the cell grid that clicks and the caret use. Fixed: the setting is read as a CSS font-family list, generic names map to the generic families, and the first installed entry is used.

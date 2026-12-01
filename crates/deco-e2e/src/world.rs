@@ -557,26 +557,34 @@ fn with_defaults(defaults: &[&str], own: Option<&str>) -> String {
 }
 
 /// The `language_server` example, built alongside the tests that use it.
+pub fn fake_server() -> PathBuf {
+    example("language_server")
+}
+
+/// The example `name` of the package under test.
 ///
-/// `cargo test` puts examples in `target/<profile>/examples/` and the test
-/// binary in `target/<profile>/deps/`. The path is derived from the test
-/// binary's path because there is no `CARGO_BIN_EXE_*` for an example.
-fn fake_server() -> PathBuf {
+/// There is no `CARGO_BIN_EXE_*` for an example, so the path is found from
+/// the test binary's. `cargo test` writes examples to
+/// `target/<profile>/examples/`. The test binary is in `target/<profile>/deps/`
+/// with Cargo's original layout, and deeper, under
+/// `target/<profile>/build/<package>/<hash>/out/`, with the layout that
+/// separates intermediate files from final ones. Searching the test binary's
+/// ancestors for `examples/<name>` finds the example with either.
+fn example(name: &str) -> PathBuf {
     let test_binary = std::env::current_exe().expect("the test binary's own path");
-    let profile = test_binary
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target/<profile>/deps/<binary>");
-    let path = profile
-        .join("examples")
-        .join(format!("language_server{}", std::env::consts::EXE_SUFFIX));
-    assert!(
-        path.is_file(),
-        "the language_server example was not built at {}.\n\
-         `cargo test -p deco-e2e` builds it; a bare `cargo test --test <name>` may not.",
-        path.display()
-    );
-    path
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    test_binary
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("examples").join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "the {name} example was not found in an `examples` directory above {}.\n\
+                 `cargo test -p deco-e2e` builds it; a bare `cargo test --test <name>` may not.",
+                test_binary.display()
+            )
+        })
 }
 
 /// Places one JSON object's keys before another's.
