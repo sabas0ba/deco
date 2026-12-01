@@ -24,25 +24,26 @@ const ROLE: &str = "DECO_TEST_LSP_ROLE";
 
 /// Path to the `fake_language_server` example.
 ///
-/// `cargo test` builds examples into `target/<profile>/examples/`, and the test
-/// binary is in `target/<profile>/deps/`. There is no `CARGO_BIN_EXE_*` for
-/// examples, so the path is derived from the test binary's path.
+/// `cargo test` builds examples into `target/<profile>/examples/`. There is no
+/// `CARGO_BIN_EXE_*` for examples, so the path is found from the test
+/// binary's. That binary is in `target/<profile>/deps/` with Cargo's original
+/// layout, and under `target/<profile>/build/<package>/<hash>/out/` with the
+/// layout that separates intermediate files, so the test binary's ancestors
+/// are searched for `examples/`.
 fn fake_server() -> std::path::PathBuf {
     let test_binary = std::env::current_exe().expect("the test binary's own path");
-    let profile_dir = test_binary
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target/<profile>/deps/<binary>");
-    let path = profile_dir.join("examples").join(format!(
-        "fake_language_server{}",
-        std::env::consts::EXE_SUFFIX
-    ));
-    assert!(
-        path.is_file(),
-        "the fake server example was not built at {}",
-        path.display()
-    );
-    path
+    let file = format!("fake_language_server{}", std::env::consts::EXE_SUFFIX);
+    test_binary
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join("examples").join(&file))
+        .find(|path| path.is_file())
+        .unwrap_or_else(|| {
+            panic!(
+                "the fake server example was not found above {}",
+                test_binary.display()
+            )
+        })
 }
 
 /// A config that runs the fake server in the given role.
