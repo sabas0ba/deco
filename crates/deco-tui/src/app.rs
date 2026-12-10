@@ -2,6 +2,8 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
@@ -23,45 +25,100 @@ use deco_editor::Click;
 /// Restores the terminal when it goes out of scope.
 ///
 /// A panic inside the event loop must not leave the terminal in raw mode on the
-/// alternate screen with no echo, so teardown runs on drop rather than at the
-/// end of `run`.
-struct TerminalGuard {
-    /// Whether the mouse was taken, so it is given back.
-    mouse: bool,
-}
+/// alternate screen with no echo, and with the mouse taken, so teardown runs
+/// on drop rather than at the end of `run`. The release profile aborts on a
+/// panic, which runs no destructor, so there a panic hook does the same
+/// teardown before the process ends (see [`install_panic_hook`]).
+struct TerminalGuard;
+
+/// What the running [`TerminalGuard`] has taken and not yet given back:
+/// [`NOTHING`], [`SCREEN`] (raw mode and the alternate screen) or
+/// [`SCREEN_AND_MOUSE`]. The guard's drop and the panic hook both give it
+/// back, and whichever runs first clears it, so the terminal is restored
+/// once.
+static TAKEN: AtomicU8 = AtomicU8::new(NOTHING);
+const NOTHING: u8 = 0;
+const SCREEN: u8 = 1;
+const SCREEN_AND_MOUSE: u8 = 2;
 
 impl TerminalGuard {
     /// Takes the terminal: raw mode, the alternate screen, and with `mouse`
     /// the mouse, whose events then reach deco rather than the terminal's own
     /// selection.
     fn enter(mouse: bool) -> Result<Self> {
+        install_panic_hook();
         terminal::enable_raw_mode().context("could not put the terminal into raw mode")?;
+        TAKEN.store(SCREEN, Ordering::SeqCst);
+        let guard = Self;
         execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
         if mouse {
+            // Recorded before the request, so a failure part-way still gives
+            // the mouse back; disabling capture that was never enabled is
+            // harmless.
+            TAKEN.store(SCREEN_AND_MOUSE, Ordering::SeqCst);
             execute!(io::stdout(), event::EnableMouseCapture)?;
         }
-        Ok(Self { mouse })
+        Ok(guard)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        // Nothing useful can be done about a failure here, and returning early
-        // would skip the rest of the restoration.
-        //
-        // The cursor shape is restored along with the screen. `editor.cursorStyle`
-        // applies only while deco is running and must not persist in the shell.
-        if self.mouse {
-            let _ = execute!(io::stdout(), event::DisableMouseCapture);
-        }
-        let _ = execute!(
-            io::stdout(),
-            cursor::SetCursorStyle::DefaultUserShape,
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        );
-        let _ = terminal::disable_raw_mode();
+        give_back();
     }
+}
+
+/// Restores what [`TAKEN`] records, if anything, and clears it.
+fn give_back() {
+    let mouse = match take_record() {
+        None => return,
+        Some(mouse) => mouse,
+    };
+    // Nothing useful can be done about a failure here, and returning early
+    // would skip the rest of the restoration.
+    //
+    // The cursor shape is restored along with the screen. `editor.cursorStyle`
+    // applies only while deco is running and must not persist in the shell.
+    if mouse {
+        let _ = execute!(io::stdout(), event::DisableMouseCapture);
+    }
+    let _ = execute!(
+        io::stdout(),
+        cursor::SetCursorStyle::DefaultUserShape,
+        cursor::Show,
+        terminal::LeaveAlternateScreen
+    );
+    let _ = terminal::disable_raw_mode();
+}
+
+/// Clears [`TAKEN`] and returns what it recorded: `None` when nothing was
+/// taken, otherwise whether the mouse was.
+fn take_record() -> Option<bool> {
+    match TAKEN.swap(NOTHING, Ordering::SeqCst) {
+        NOTHING => None,
+        taken => Some(taken == SCREEN_AND_MOUSE),
+    }
+}
+
+/// Installs, once per process, a panic hook that gives the terminal back
+/// before the previous hook prints the panic, so the message lands on the
+/// normal screen and the shell is usable after the process aborts.
+///
+/// Only where a panic aborts. Where it unwinds, the guard's drop restores the
+/// terminal when the event loop's thread unwinds, and a panic on another
+/// thread must not take the terminal from an editor that keeps running.
+fn install_panic_hook() {
+    if !cfg!(panic = "abort") {
+        return;
+    }
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            give_back();
+            previous(info);
+        }));
+    });
 }
 
 /// The caret shape set by `editor.cursorStyle`, or `None` to keep the
@@ -2518,6 +2575,19 @@ fn save(
 mod tests {
     use super::*;
     use deco_theme::Rgba;
+
+    /// The guard's drop and the panic hook both give the terminal back; the
+    /// record says what to give back, and only the first to read it does.
+    #[test]
+    fn what_was_taken_is_given_back_once() {
+        TAKEN.store(SCREEN_AND_MOUSE, Ordering::SeqCst);
+        assert_eq!(take_record(), Some(true), "the screen and the mouse");
+        assert_eq!(take_record(), None, "already given back");
+
+        TAKEN.store(SCREEN, Ordering::SeqCst);
+        assert_eq!(take_record(), Some(false), "the screen alone");
+        assert_eq!(take_record(), None);
+    }
 
     /// The size and modification time of the file at `path`, as an undo
     /// records it.

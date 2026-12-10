@@ -24,6 +24,12 @@ The selection is cleared when the program writes to the screen, when the history
 
 With the mouse taken, the terminal's own selection usually needs shift held while dragging; the exact modifier depends on the terminal. `"deco.mouse": false` in `settings.json` leaves the mouse to the terminal instead, and takes effect when deco starts.
 
+deco gives the mouse back with the rest of the terminal when it exits, including when it stops on an internal error: the release build aborts on a panic, and a panic hook restores the terminal before the message is printed.
+
+## In the GPU frontend
+
+A drag or a release with the pointer outside the window, or in the strip past the last whole column or row, is taken at the nearest cell on the grid's edge, as a terminal reports it. A drag that leaves the text therefore keeps selecting, and a program in the terminal receives the release of a press it was sent. A press, a move or the wheel there is ignored.
+
 ## Not built yet
 
 - No context menu, and no drag of a tab or a file.
