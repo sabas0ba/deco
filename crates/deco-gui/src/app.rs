@@ -457,7 +457,14 @@ impl ApplicationHandler for App<'_> {
                 };
                 self.pointer_event(event_loop, action, true);
             }
-            WindowEvent::CursorLeft { .. } => self.pointer = None,
+            // With a button held, the last position is kept: the release, or
+            // a drag the platform still reports, belongs to that press and is
+            // reported at the grid's nearest edge.
+            WindowEvent::CursorLeft { .. } => {
+                if self.held.is_none() {
+                    self.pointer = None;
+                }
+            }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
                     winit::event::MouseButton::Left => Button::Left,
@@ -532,6 +539,11 @@ impl ApplicationHandler for App<'_> {
 impl App<'_> {
     /// Reports a mouse event at the pointer's cell to the driver. A move
     /// within the cell of the last report is not reported again.
+    ///
+    /// A press, a move or the wheel outside the grid is not reported. A drag
+    /// or a release there is reported at the nearest edge cell, because it
+    /// ends or continues a press made inside: dropped, the session would keep
+    /// the drag and a program in the terminal would never see the release.
     fn pointer_event(&mut self, event_loop: &ActiveEventLoop, action: Action, is_move: bool) {
         let now_ms = self.now_ms();
         let (Some(gpu), Some(driver), Some((x, y))) =
@@ -541,7 +553,11 @@ impl App<'_> {
         };
         let metrics = gpu.metrics(self.session);
         let size = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
-        let Some((col, row)) = metrics.cell_at(x, y, size) else {
+        let cell = match action {
+            Action::Drag(_) | Action::Release(_) => Some(metrics.nearest_cell(x, y, size)),
+            _ => metrics.cell_at(x, y, size),
+        };
+        let Some((col, row)) = cell else {
             return;
         };
         if is_move && self.last_cell == Some((col, row)) {

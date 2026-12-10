@@ -84,6 +84,28 @@ impl Metrics {
         let row = (y / self.line_height).floor();
         (col < f32::from(cols) && row < f32::from(rows)).then_some((col as u16, row as u16))
     }
+
+    /// The cell under the pixel at `x`, `y`, or the edge cell nearest to it
+    /// when the pixel is outside the grid: left of or above the window, or in
+    /// the strip past the last whole column or row.
+    ///
+    /// A button released or dragged there still belongs to the press that
+    /// started inside the grid, so it is reported at the edge, as a terminal
+    /// reports a pointer that left its window.
+    pub fn nearest_cell(self, x: f32, y: f32, (cols, rows): (u16, u16)) -> (u16, u16) {
+        let clamp = |pixels: f32, cell: f32, count: u16| {
+            let index = (pixels / cell).floor();
+            // NaN, from a degenerate position, becomes the first cell.
+            if index.is_nan() {
+                return 0;
+            }
+            index.clamp(0.0, f32::from(count.saturating_sub(1))) as u16
+        };
+        (
+            clamp(x, self.cell_width, cols),
+            clamp(y, self.line_height, rows),
+        )
+    }
 }
 
 /// An axis-aligned rectangle in pixels.
@@ -448,6 +470,21 @@ mod tests {
             "past the last column"
         );
         assert_eq!(metrics.cells(0.0, 0.0), (1, 1));
+    }
+
+    #[test]
+    fn a_pixel_outside_the_grid_is_placed_on_its_nearest_edge_cell() {
+        let metrics = metrics();
+        let size = metrics.cells(105.0, 41.0);
+        assert_eq!(size, (10, 2));
+        // Inside, the same cell as `cell_at`.
+        assert_eq!(metrics.nearest_cell(15.0, 25.0, size), (1, 1));
+        // The strip past the last whole column, and below the last row.
+        assert_eq!(metrics.nearest_cell(101.0, 0.0, size), (9, 0));
+        assert_eq!(metrics.nearest_cell(15.0, 500.0, size), (1, 1));
+        // Left of and above the window.
+        assert_eq!(metrics.nearest_cell(-30.0, -1.0, size), (0, 0));
+        assert_eq!(metrics.nearest_cell(f32::NAN, f32::NAN, size), (0, 0));
     }
 }
 
