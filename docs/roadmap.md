@@ -107,7 +107,7 @@ updater.
    exits.
 2. Download, verify against the published `.sha256`, stage beside the binary.
 3. Atomic replace, per platform, with tests where tests can run (Wine covers
-   the Windows path daily).
+   the Windows path under `ci:full` and `workflow_dispatch`).
 4. The read-only-install detection and its refusal message.
 
 ## AI features
