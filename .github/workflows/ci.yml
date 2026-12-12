@@ -37,20 +37,20 @@ name: CI
 #                                  is too slow for every push to a pull
 #                                  request.
 #
-#   daily, on main                 `cross`, `cross-build`, `msrv` and
-#                                  `supply-chain`. None of these depends on
-#                                  individual commits. The Windows and macOS
-#                                  substitutes and the packaging path break
-#                                  when a dependency or a target changes. The
-#                                  advisory database changes independently of
-#                                  this repository. The MSRV changes when a
-#                                  dependency raises its own. A daily run is
-#                                  frequent enough for all four, and `ci:full`
-#                                  runs them on a branch that needs them.
-#
-#   a pull request labelled        everything above, plus `gui-check`,
-#   `ci:full`, or a manual         `test-platforms` and `cross-build-platforms`
-#   `workflow_dispatch`            on real macOS and Windows runners.
+#   a pull request labelled        everything above, plus `cross`,
+#   `ci:full`, or a manual         `cross-build`, `msrv` and `supply-chain`,
+#   `workflow_dispatch`            and `test-platforms` and
+#                                  `cross-build-platforms` on real macOS and
+#                                  Windows runners. The first four do not
+#                                  depend on individual commits. The Windows
+#                                  and macOS substitutes and the packaging path
+#                                  break when a dependency or a target changes.
+#                                  The advisory database changes independently
+#                                  of this repository. The MSRV changes when a
+#                                  dependency raises its own. There is no
+#                                  scheduled run: label a dependency update
+#                                  `ci:full`, or dispatch the workflow before a
+#                                  release.
 #
 #   a release tag                  everything except the two packaging jobs,
 #                                  `cross-build` and `cross-build-platforms`.
@@ -72,9 +72,10 @@ name: CI
 #
 # `cargo xtask cross` does not cover macOS at runtime, the MSVC ABI, or
 # differences between Wine's Win32 and Microsoft's; `xtask/src/cross.rs`
-# describes the gaps. Because it runs daily, a regression in those paths can
-# reach main and remain undetected for up to a day, and one specific to real
-# macOS or MSVC can remain undetected until a tag. Label a pull request
+# describes the gaps. Because it runs only for `ci:full`, a manual dispatch or
+# a tag, a regression in those paths can reach main and remain undetected
+# until one of those runs, and one specific to real macOS or MSVC can remain
+# undetected until a tag. Label a pull request
 # `ci:full` to run the premium jobs early. Do this for platform-specific
 # changes and for dependency updates, which affect `msrv` and `supply-chain`.
 
@@ -88,11 +89,6 @@ on:
   # still billed.
   pull_request:
     types: [opened, synchronize, reopened, labeled]
-  # The daily tier. A schedule always runs on the default branch (main).
-  # 03:11 rather than on the hour, because scheduled runs on the hour are
-  # queued longer.
-  schedule:
-    - cron: '11 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -127,7 +123,7 @@ jobs:
   # (three more third-party actions for a check that reads strings), rebuild
   # xtask, and be billed a rounded-up minute for about a second of work.
   #
-  # The MSRV check is in the daily tier, not here, because the MSRV changes when
+  # The MSRV check is in the `ci:full` tier, not here, because the MSRV changes when
   # a dependency raises its own, not when this repository changes.
   check:
     name: Format, lint and docs
@@ -242,7 +238,8 @@ jobs:
           path: target/gui-check
           retention-days: 14
 
-  # Daily on main, and on demand. Checks Windows and macOS from a Linux runner.
+  # On demand, for `ci:full` and on a tag. Checks Windows and macOS from a
+  # Linux runner.
   #
   # `cargo xtask cross` with no flag runs both parts: the type check for every
   # shipped Apple and Windows triple, then the Wine run. One job shares the
@@ -251,8 +248,7 @@ jobs:
   cross:
     name: Windows and macOS from Linux
     if: >-
-      github.event_name == 'schedule'
-      || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch'
       || startsWith(github.ref, 'refs/tags/v')
       || (contains(github.event.pull_request.labels.*.name, 'ci:full')
           && (github.event.action != 'labeled'
@@ -288,14 +284,13 @@ jobs:
           sudo apt-get install -y --no-install-recommends mingw-w64 wine64 cmake libz-mingw-w64-dev
       - run: cargo xtask cross
 
-  # Daily. The MSRV changes when a dependency raises its own, which arrives as
-  # a dependabot pull request. Label that pull request `ci:full` to run this
+  # On demand. The MSRV changes when a dependency raises its own, which arrives
+  # as a dependabot pull request. Label that pull request `ci:full` to run this
   # job on it.
   msrv:
     name: Minimum supported Rust version
     if: >-
-      github.event_name == 'schedule'
-      || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch'
       || startsWith(github.ref, 'refs/tags/v')
       || (contains(github.event.pull_request.labels.*.name, 'ci:full')
           && (github.event.action != 'labeled'
@@ -317,14 +312,14 @@ jobs:
       # is invoked directly because xtask does not build on this toolchain.
       - run: cargo check --locked --workspace --exclude deco-gui --exclude xtask
 
-  # Daily. A newly published advisory can fail this job without any change in
-  # the repository, so it runs on a schedule. Running it on every push checked
-  # the same dependency graph several times a day.
+  # On demand. A newly published advisory can fail this job without any change
+  # in the repository, so it does not run on every push, which checked the same
+  # dependency graph several times a day. Dispatch the workflow to check the
+  # current advisories.
   supply-chain:
     name: Supply chain
     if: >-
-      github.event_name == 'schedule'
-      || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch'
       || startsWith(github.ref, 'refs/tags/v')
       || (contains(github.event.pull_request.labels.*.name, 'ci:full')
           && (github.event.action != 'labeled'
@@ -342,9 +337,9 @@ jobs:
       # See deny.toml for the purpose of each check.
       - run: cargo xtask deny
 
-  # Daily, and not on a tag. Packaging usually breaks when a target or a cross
-  # toolchain changes, not when the editor changes. A daily run detects this
-  # before a release. On a tag, release.yml builds the same three targets with
+  # On demand, and not on a tag. Packaging usually breaks when a target or a
+  # cross toolchain changes, not when the editor changes. Dispatch the workflow
+  # before a release to detect this. On a tag, release.yml builds the same three targets with
   # the same `cargo xtask dist`, so building them here would duplicate that
   # work.
   #
@@ -353,8 +348,7 @@ jobs:
   cross-build:
     name: Cross build ${{ matrix.target }}
     if: >-
-      github.event_name == 'schedule'
-      || github.event_name == 'workflow_dispatch'
+      github.event_name == 'workflow_dispatch'
       || (contains(github.event.pull_request.labels.*.name, 'ci:full')
           && (github.event.action != 'labeled'
               || github.event.label.name == 'ci:full'))
