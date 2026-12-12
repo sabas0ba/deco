@@ -103,7 +103,7 @@ $ cargo xtask gui-check --deco path/to/deco
 $ WGPU_BACKEND=gl cargo xtask gui-check # Mesa's OpenGL driver instead of its Vulkan one
 ```
 
-It needs a Linux host with Docker and nothing else, because the binaries it mounts are built on the host. It builds `deco` with the `gui` feature, builds the image in [`xtask/gui-check`](../xtask/gui-check/Dockerfile) the first time, and runs one container per scenario. Only build output enters the container: the `deco` binary, the `xtask` binary that drives it, and the scenario directory, all mounted read-only. The container has no network, no capabilities and a read-only root filesystem, and runs as an unprivileged user.
+It needs a Linux host with Docker and nothing else. It builds `deco` with the `gui` feature and the `xtask` binary that drives it in a Rust image on the same Debian release as the image the scenarios run in (`BUILDER` in [`xtask/src/gui_check.rs`](../xtask/src/gui_check.rs), pinned by digest), so the binaries need no newer glibc than that image has, whatever the host's. The host downloads the crates into `target/gui-check-build/`, and the build runs offline with no network. Then it builds the image in [`xtask/gui-check`](../xtask/gui-check/Dockerfile) the first time, and runs one container per scenario. A binary given with `--deco` is used as it is, so it has to be built against glibc 2.41 or older. Only build output enters the container: the two binaries and the scenario directory, all mounted read-only. The container has no network, no capabilities and a read-only root filesystem, and runs as an unprivileged user.
 
 The output for each scenario is in `target/gui-check/<scenario>/`:
 

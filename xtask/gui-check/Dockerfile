@@ -5,7 +5,9 @@
 # the X client libraries winit loads, one monospace font, and xdotool for the
 # input the scenario sends. Nothing from the repository is built or copied in:
 # the `deco` binary, the `xtask` binary that drives it, the scenario and its
-# workspace are mounted read-only when the container starts.
+# workspace are mounted read-only when the container starts. The binaries are
+# built in a Rust image on this same Debian release (`BUILDER` in
+# xtask/src/gui_check.rs), so they need no newer glibc than this image has.
 #
 # Reproducibility: the base image is pinned by digest, and apt installs from
 # a fixed snapshot of the Debian archive (snapshot.sources), so the same file

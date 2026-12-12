@@ -239,10 +239,8 @@ jobs:
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
           key: gui-check
-      - name: Install GUI build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libx11-dev libxkbcommon-dev
+      # `deco` is built in a container (docs/testing.md), so the host needs no
+      # X libraries.
       - run: cargo xtask gui-check
       # The screenshots and logs, including on failure, which is when they
       # are needed.

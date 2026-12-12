@@ -1,12 +1,15 @@
 //! `cargo xtask gui-check`: the GPU frontend on a virtual display, in a
 //! container, driven by a scenario.
 //!
-//! The host builds `deco` with the `gui` feature and the image in
-//! `xtask/gui-check/`, then runs one container a scenario. Only build output
-//! goes in: the `deco` binary, this `xtask` binary (whose `gui-check-drive`
-//! subcommand runs inside), and the scenario directory, all mounted
-//! read-only. The container has no network, no capabilities and a read-only
-//! root filesystem, and runs as an unprivileged user. What it observes is
+//! `deco` with the `gui` feature and `xtask` (whose `gui-check-drive`
+//! subcommand runs inside) are built in [`BUILDER`], a Rust image on the same
+//! Debian release as the image in `xtask/gui-check/`, so the binaries need no
+//! newer glibc than that image has, whatever the host's. The host only
+//! downloads the crates, and the build has no network. Then one container
+//! runs each scenario. Only build output goes in: the two binaries and the
+//! scenario directory, all mounted read-only. The container has no network,
+//! no capabilities and a read-only root filesystem, and runs as an
+//! unprivileged user. What it observes is
 //! written to `target/gui-check/<scenario>/`; `drive.rs` lists the files.
 //!
 //! Scenarios live in `xtask/gui-check/scenarios/`; `scenario.rs` describes
@@ -28,6 +31,14 @@ pub use drive::run as drive;
 /// The image's name. The tag is a hash of the files the image is built from,
 /// so a changed Dockerfile builds a new image and an unchanged one is reused.
 const IMAGE: &str = "deco-gui-check";
+/// The image `deco` and `xtask` are built in. Its Debian release is the
+/// image's, so the binaries link against the same glibc; one built on a newer
+/// host does not start in the image. The digest pins the content.
+const BUILDER: &str =
+    "rust:1.100.1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578";
+/// The toolchain in [`BUILDER`]. Naming it keeps `rust-toolchain.toml`'s
+/// `stable` from sending rustup to the network.
+const BUILDER_TOOLCHAIN: &str = "1.100.1";
 /// The id the container runs as when the host user is root, so that nothing
 /// in it runs as root.
 #[cfg(unix)]
@@ -73,28 +84,12 @@ pub fn run(root: &Path, options: &Options) -> Result<()> {
     let image_dir = root.join("xtask/gui-check");
     let scenarios = scenarios(&image_dir.join("scenarios"), &options.scenarios)?;
 
-    let deco = match &options.deco {
-        Some(path) => path.clone(),
-        None => {
-            crate::run_cargo(
-                root,
-                &[
-                    "build",
-                    "--locked",
-                    "--release",
-                    "-p",
-                    "deco",
-                    "--features",
-                    "gui",
-                ],
-            )?;
-            root.join("target/release/deco")
-        }
-    };
+    let built = build_binaries(root, options)?;
+    let deco = options.deco.clone().unwrap_or(built.deco);
     let deco = deco
         .canonicalize()
         .with_context(|| format!("{} does not exist", deco.display()))?;
-    let xtask = std::env::current_exe().context("could not find the xtask binary")?;
+    let xtask = built.xtask;
 
     let image = build_image(&image_dir, options)?;
     let mut failed = Vec::new();
@@ -121,6 +116,72 @@ pub fn run(root: &Path, options: &Options) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// The binaries mounted into the container.
+struct Built {
+    deco: PathBuf,
+    xtask: PathBuf,
+}
+
+/// Builds `deco` (unless `--deco` names one) and `xtask` in [`BUILDER`].
+///
+/// The crates are downloaded on the host into a cargo home under
+/// `target/gui-check-build/`, and the build runs offline with no network, so
+/// the container only reads the source tree and writes its own directory.
+fn build_binaries(root: &Path, options: &Options) -> Result<Built> {
+    let dir = root.join("target/gui-check-build");
+    let cargo_home = dir.join("cargo");
+    std::fs::create_dir_all(&cargo_home)
+        .with_context(|| format!("creating {}", cargo_home.display()))?;
+    let cargo_home_text = cargo_home.to_string_lossy().into_owned();
+    crate::run_with_env(
+        root,
+        "cargo",
+        &["fetch", "--locked"],
+        &[("CARGO_HOME", &cargo_home_text)],
+    )?;
+
+    let mut packages = vec!["-p", "xtask"];
+    if options.deco.is_none() {
+        packages.extend(["-p", "deco", "--features", "deco/gui"]);
+    }
+    // The build writes files the host keeps, so it runs as their owner,
+    // root included, rather than as the scenario's unprivileged user.
+    let user = owner_of(&dir)?;
+    let builder = format!("{}/{BUILDER}", options.registry);
+    let mut args = vec![
+        "run".to_string(),
+        "--rm".into(),
+        "--network=none".into(),
+        "--cap-drop=ALL".into(),
+        "--security-opt=no-new-privileges".into(),
+        format!("--user={user}"),
+        "--mount".into(),
+        format!("type=bind,source={},target=/src,readonly", root.display()),
+        "--mount".into(),
+        format!("type=bind,source={},target=/build", dir.display()),
+        "--workdir=/src".into(),
+        "--env=HOME=/build".into(),
+        "--env=CARGO_HOME=/build/cargo".into(),
+        "--env=CARGO_TARGET_DIR=/build/target".into(),
+        format!("--env=RUSTUP_TOOLCHAIN={BUILDER_TOOLCHAIN}"),
+        builder,
+        "cargo".into(),
+        "build".into(),
+        "--offline".into(),
+        "--locked".into(),
+        "--release".into(),
+    ];
+    args.extend(packages.iter().map(|arg| arg.to_string()));
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    crate::run_with_env(root, "docker", &args, &[])?;
+
+    let release = dir.join("target/release");
+    Ok(Built {
+        deco: release.join("deco"),
+        xtask: release.join("xtask"),
+    })
 }
 
 /// The scenario directories under `dir`, by name: those `wanted`, or all of
@@ -253,6 +314,19 @@ fn container_user(out: &Path) -> Result<String> {
     } else {
         Ok(format!("{}:{}", metadata.uid(), metadata.gid()))
     }
+}
+
+/// `uid:gid` of whoever owns `path`.
+#[cfg(unix)]
+fn owner_of(path: &Path) -> Result<String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    Ok(format!("{}:{}", metadata.uid(), metadata.gid()))
+}
+
+#[cfg(not(unix))]
+fn owner_of(_path: &Path) -> Result<String> {
+    bail!("`cargo xtask gui-check` runs on a Linux host")
 }
 
 /// Elsewhere the host cannot build the Linux binaries that the container
