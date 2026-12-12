@@ -166,9 +166,13 @@ impl Scratch {
         for dir in [&dirs.framebuffer, &dirs.home, &dirs.runtime] {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
-        // XDG_RUNTIME_DIR must be private to its user.
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dirs.runtime, std::fs::Permissions::from_mode(0o700))?;
+        // XDG_RUNTIME_DIR must be private to its user. This runs inside the
+        // Linux container; the cfg lets the host build xtask elsewhere.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dirs.runtime, std::fs::Permissions::from_mode(0o700))?;
+        }
         Ok(dirs)
     }
 }

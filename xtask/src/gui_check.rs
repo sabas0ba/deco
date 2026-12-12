@@ -30,6 +30,7 @@ pub use drive::run as drive;
 const IMAGE: &str = "deco-gui-check";
 /// The id the container runs as when the host user is root, so that nothing
 /// in it runs as root.
+#[cfg(unix)]
 const UNPRIVILEGED: &str = "10001:10001";
 
 /// Variables passed from the host to the container, and from there to the
@@ -242,6 +243,7 @@ fn run_one(image: &str, scenario: &Path, out: &Path, deco: &Path, xtask: &Path) 
 /// The user the container runs as: the owner of `out`, so the host user can
 /// read and remove what the container writes, or an unprivileged id when
 /// that owner is root. In the second case `out` is opened to that id.
+#[cfg(unix)]
 fn container_user(out: &Path) -> Result<String> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let metadata = std::fs::metadata(out)?;
@@ -251,6 +253,13 @@ fn container_user(out: &Path) -> Result<String> {
     } else {
         Ok(format!("{}:{}", metadata.uid(), metadata.gid()))
     }
+}
+
+/// Elsewhere the host cannot build the Linux binaries that the container
+/// runs, so the check stops here.
+#[cfg(not(unix))]
+fn container_user(_out: &Path) -> Result<String> {
+    bail!("`cargo xtask gui-check` runs on a Linux host")
 }
 
 #[cfg(test)]
