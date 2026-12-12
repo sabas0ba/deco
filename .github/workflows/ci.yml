@@ -26,7 +26,14 @@ name: CI
 #                                  extension host. These are the per-commit
 #                                  regression checks.
 #
-#   a merge to main                `test` alone. Actions runs a pull request's
+#   a dependabot pull request      `check` and `test`, plus `msrv` and
+#   that updates Cargo             `supply-chain`. A Cargo update is the change
+#   dependencies                   that moves the MSRV and the supply-chain
+#                                  results, so both run without a label. Both
+#                                  are Linux jobs. The platform jobs still
+#                                  need `ci:full`.
+#
+#   a merge to main               `test` alone. Actions runs a pull request's
 #                                  jobs against the merge of the head and the
 #                                  base, so `check` has already run on this
 #                                  tree. The tests detect the remaining case:
@@ -74,7 +81,8 @@ name: CI
 # until one of those runs, and one specific to real macOS or MSVC can remain
 # undetected until a tag. Label a pull request
 # `ci:full` to run the premium jobs early. Do this for platform-specific
-# changes and for dependency updates, which affect `msrv` and `supply-chain`.
+# changes and for dependency updates with per-platform code. A Cargo update
+# from dependabot runs `msrv` and `supply-chain` without the label.
 
 on:
   push:
@@ -91,8 +99,15 @@ on:
 permissions:
   contents: read
 
+# One run per ref, and a newer run replaces an older one. A label other than
+# `ci:full` starts a run whose jobs are all skipped, so that run has a group of
+# its own. In the shared group it cancelled the run it followed: dependabot
+# adds two labels right after opening a pull request, and the first label's
+# run cancelled the `opened` run, which left the pull request with no `check`
+# or `test` result. Adding `ci:full` stays in the shared group, because its run
+# includes `check` and `test` and replaces the run it cancels.
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'ci:full' && '-label' || '' }}
   cancel-in-progress: true
 
 env:
@@ -245,9 +260,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends mingw-w64 wine64 cmake libz-mingw-w64-dev
       - run: cargo xtask cross
 
-  # On demand. The MSRV changes when a dependency raises its own, which arrives
-  # as a dependabot pull request. Label that pull request `ci:full` to run this
-  # job on it.
+  # On demand, and on dependabot's Cargo updates. The MSRV changes when a
+  # dependency raises its own, which arrives as a dependabot pull request on a
+  # `dependabot/cargo/` branch, so this job runs on those without a label.
+  # Its last clause is the same as supply-chain's.
   msrv:
     name: Minimum supported Rust version
     if: >-
@@ -256,6 +272,9 @@ jobs:
       || (contains(github.event.pull_request.labels.*.name, 'ci:full')
           && (github.event.action != 'labeled'
               || github.event.label.name == 'ci:full'))
+      || (github.event_name == 'pull_request'
+          && github.event.action != 'labeled'
+          && startsWith(github.head_ref, 'dependabot/cargo/'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -276,7 +295,8 @@ jobs:
   # On demand. A newly published advisory can fail this job without any change
   # in the repository, so it does not run on every push, which checked the same
   # dependency graph several times a day. Dispatch the workflow to check the
-  # current advisories.
+  # current advisories. It also runs on dependabot's Cargo updates, which change
+  # the dependency graph that it checks.
   supply-chain:
     name: Supply chain
     if: >-
@@ -285,6 +305,9 @@ jobs:
       || (contains(github.event.pull_request.labels.*.name, 'ci:full')
           && (github.event.action != 'labeled'
               || github.event.label.name == 'ci:full'))
+      || (github.event_name == 'pull_request'
+          && github.event.action != 'labeled'
+          && startsWith(github.head_ref, 'dependabot/cargo/'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

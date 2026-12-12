@@ -278,11 +278,14 @@ Actions also bills each job's wall-clock time rounded up to the minute, which is
 | When | What runs |
 | --- | --- |
 | every push to a pull request | `check` — fmt, clippy, rustdoc, commit messages, `docs --check` — and `test` — the workspace suite and the extension host |
+| a dependabot pull request that updates Cargo dependencies | `check` and `test`, plus the MSRV check and `cargo deny`, both on Linux. A Cargo update is what changes their results, so they run without a label |
 | a merge to `main` | `test` alone. A pull request's jobs already ran against the merge of its head and base, so the remaining risk is that `main` changed after that run. Only the tests detect a semantic conflict in a clean merge |
 | a pull request labelled `ci:full`, or `workflow_dispatch` | all of the above, plus `cargo xtask cross`, the three Linux `dist` targets, the MSRV check, `cargo deny` and the real macOS and Windows runners. The four Linux checks are not usually affected by code changes such as renaming a function; they fail when a dependency, a target or the advisory database changes. They have no scheduled run |
 | a release tag | all of the above, except the packaging jobs — the release workflow builds all seven targets from the same `cargo xtask dist` on the same tag, and its copy is the one that ships |
 
-Label a pull request `ci:full` for platform-specific changes and for dependency updates, because dependency updates can change the MSRV and the supply-chain policy results.
+Label a pull request `ci:full` for platform-specific changes and for dependency updates with per-platform code. A dependabot Cargo update runs the MSRV check and `cargo deny` without the label. A Cargo update made by hand needs `ci:full` for them.
+
+Adding a label other than `ci:full` starts a run whose jobs are all skipped. That run has its own concurrency group, so it does not cancel the run it follows. Dependabot adds two labels right after it opens a pull request, and in a shared group those runs would cancel the pull request's `check` and `test` run.
 
 Between tags, `cargo xtask cross` replaces the macOS and Windows runners with checks on a Linux runner:
 
