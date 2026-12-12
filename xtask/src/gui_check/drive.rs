@@ -40,6 +40,8 @@ const SETTLE_LIMIT: Duration = Duration::from_secs(3);
 const QUIT_LIMIT: Duration = Duration::from_secs(10);
 /// How often the report file and the processes are polled.
 const POLL: Duration = Duration::from_millis(50);
+/// How many lines of `deco.log` a failed run repeats on stderr.
+const LOG_TAIL: usize = 40;
 
 /// What the editor's report file says: see `deco_gui::report`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -143,6 +145,9 @@ pub fn run(scenario: &Path, out: &Path, deco: &Path) -> Result<()> {
         for failure in &failures {
             writeln!(result, "{failure}")?;
         }
+        // The output directory is an artifact, but a CI log is read first,
+        // so the end of the editor's own output is repeated there.
+        print_tail(&out.join("deco.log"), LOG_TAIL);
         bail!("{}", failures.join("; "))
     }
 }
@@ -493,6 +498,24 @@ fn shoot(framebuffer: &Path, area: Area, file: &Path) -> Result<()> {
     let picture = image::read_xwd(&bytes, Some(area))?;
     std::fs::write(file, image::png(&picture)?)
         .with_context(|| format!("writing {}", file.display()))
+}
+
+/// Prints the last `lines` lines of `path` to stderr, or nothing when it
+/// cannot be read.
+fn print_tail(path: &Path, lines: usize) {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return;
+    };
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(lines);
+    eprintln!(
+        "--- last {} lines of {} ---",
+        all.len() - start,
+        path.display()
+    );
+    for line in &all[start..] {
+        eprintln!("{line}");
+    }
 }
 
 fn wait_for(limit: Duration, what: &str, mut done: impl FnMut() -> Result<bool>) -> Result<()> {
