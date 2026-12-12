@@ -1,59 +1,35 @@
 //! The window, the GPU device, and the event loop.
 //!
-//! This is the only module that needs a display. Everything it draws comes from
-//! [`mod@crate::layout`], which is testable without one. Changes to how the
-//! editor looks are normally made in that module, not here.
+//! This is the only module that needs a display. What it draws is the frame
+//! the terminal frontend's renderer lays out, placed in pixels by
+//! [`mod@crate::grid`], which is testable without one. Changes to how the
+//! editor looks are normally made in the renderer, not here.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
 use anyhow::{anyhow, Context as _, Result};
-use deco_editor::{Outcome, Session};
+use deco_editor::Session;
 use deco_theme::Rgba;
+use deco_tui::mouse::{Action, Button, Mouse};
+use deco_tui::{Driver, Flow, Options, RemoteSession};
 use glyphon::{
-    Attrs, Buffer as TextBuffer, Cache, Color, Family, FontSystem, Metrics as TextMetrics,
-    Resolution, Shaping, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
+    Attrs, Buffer as TextBuffer, Cache, Color, FontSystem, Metrics as TextMetrics, Resolution,
+    Shaping, Style, SwashCache, TextArea, TextAtlas, TextBounds, TextRenderer, Viewport,
 };
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{ElementState, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::ModifiersState;
 use winit::window::{Window, WindowId};
 
+use crate::font::FamilyName;
+use crate::grid::{Grid, Metrics};
 use crate::keys::chord_from_event;
-use crate::layout::{self, Metrics};
 
 fn to_glyphon(color: Rgba) -> Color {
     Color::rgba(color.r, color.g, color.b, color.a)
-}
-
-/// `text` split into pieces with their colour, `None` for the default.
-///
-/// Where ranges overlap, the later one wins, so the character under a block
-/// caret keeps the caret's text colour inside a selection.
-fn recolored_spans(
-    text: &str,
-    recolored: &[(std::ops::Range<usize>, Rgba)],
-) -> Vec<(String, Option<Rgba>)> {
-    let chars: Vec<char> = text.chars().collect();
-    let mut colors: Vec<Option<Rgba>> = vec![None; chars.len()];
-    for (range, color) in recolored {
-        for slot in colors
-            .iter_mut()
-            .take(range.end.min(chars.len()))
-            .skip(range.start)
-        {
-            *slot = Some(*color);
-        }
-    }
-    let mut spans: Vec<(String, Option<Rgba>)> = Vec::new();
-    for (c, color) in chars.into_iter().zip(colors) {
-        match spans.last_mut() {
-            Some((piece, last)) if *last == color => piece.push(c),
-            _ => spans.push((c.to_string(), color)),
-        }
-    }
-    spans
 }
 
 /// The advance width of one character in `family` at the size in `metrics`.
@@ -61,19 +37,38 @@ fn recolored_spans(
 /// Measured on `M`, whose advance equals every other glyph's in a monospace
 /// face. Returns zero when nothing was shaped, which
 /// [`Metrics::with_cell_width`] ignores.
-fn measure_advance(font_system: &mut FontSystem, family: &str, metrics: Metrics) -> f32 {
+fn measure_advance(font_system: &mut FontSystem, family: &FamilyName, metrics: Metrics) -> f32 {
     let mut buffer = TextBuffer::new(
         font_system,
         TextMetrics::new(metrics.font_size, metrics.line_height),
     );
     let mut buffer = buffer.borrow_with(font_system);
-    let attrs = Attrs::new().family(Family::Name(family));
+    let attrs = Attrs::new().family(family.as_family());
     buffer.set_text("M", &attrs, Shaping::Advanced, None);
     buffer
         .layout_runs()
         .next()
         .and_then(|run| run.glyphs.first())
         .map_or(0.0, |glyph| glyph.w)
+}
+
+/// A text buffer holding `text`, shaped and laid out.
+///
+/// cosmic-text 0.19 only marks a buffer's text as changed; it shapes and lays
+/// out on the next call that needs the result. glyphon's `prepare` reads the
+/// laid-out lines without making that call, so a buffer that is not shaped
+/// here draws nothing.
+fn shaped_buffer(
+    font_system: &mut FontSystem,
+    text: &str,
+    attrs: &Attrs<'_>,
+    metrics: TextMetrics,
+) -> TextBuffer {
+    let mut buffer = TextBuffer::new(font_system, metrics);
+    let mut shaped = buffer.borrow_with(font_system);
+    shaped.set_text(text, attrs, Shaping::Advanced, None);
+    shaped.shape_until_scroll(false);
+    buffer
 }
 
 /// Everything that only exists once a window and device are available.
@@ -90,6 +85,10 @@ struct Gpu {
     renderer: TextRenderer,
     /// Draws the filled rectangles under the text.
     quads: crate::quads::QuadRenderer,
+    /// `editor.fontFamily` as last read, and the family chosen from it.
+    /// Choosing searches the installed faces, so it is repeated only when the
+    /// setting changes.
+    family: Option<(String, FamilyName)>,
     /// The last measured cell width, with the family and size it was
     /// measured for. Measuring shapes text, so it is repeated only when
     /// either changes.
@@ -158,6 +157,7 @@ impl Gpu {
             atlas,
             renderer,
             quads,
+            family: None,
             advance: None,
         })
     }
@@ -165,16 +165,31 @@ impl Gpu {
     /// The metrics for `session`, with the cell width measured from the font.
     fn metrics(&mut self, session: &Session) -> Metrics {
         let estimate = Metrics::from_session(session, self.window.scale_factor() as f32);
-        let family = &session.document.settings.font_family;
+        let setting = &session.document.settings.font_family;
         let measured = match &self.advance {
-            Some((known, size, width)) if known == family && *size == estimate.font_size => *width,
+            Some((known, size, width)) if known == setting && *size == estimate.font_size => *width,
             _ => {
-                let width = measure_advance(&mut self.font_system, family, estimate);
-                self.advance = Some((family.clone(), estimate.font_size, width));
+                let family = self.family(setting);
+                let width = measure_advance(&mut self.font_system, &family, estimate);
+                self.advance = Some((setting.clone(), estimate.font_size, width));
                 width
             }
         };
         estimate.with_cell_width(measured)
+    }
+
+    /// The family `setting` (`editor.fontFamily`) chooses.
+    fn family(&mut self, setting: &str) -> FamilyName {
+        match &self.family {
+            Some((known, family)) if known == setting => family.clone(),
+            _ => {
+                let font_system = &self.font_system;
+                let family =
+                    crate::font::choose(setting, |name| crate::font::installed(font_system, name));
+                self.family = Some((setting.to_string(), family.clone()));
+                family
+            }
+        }
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -183,70 +198,24 @@ impl Gpu {
         self.surface.configure(&self.device, &self.config);
     }
 
-    /// Draws one frame.
-    fn draw(&mut self, session: &Session) -> Result<()> {
-        let metrics = self.metrics(session);
+    /// Draws one frame: `grid`, which [`crate::grid::grid`] placed.
+    fn draw(&mut self, grid: &Grid, family: &FamilyName, metrics: Metrics) -> Result<()> {
         let width = self.config.width as f32;
         let height = self.config.height as f32;
-        let laid_out = layout::layout(session, width, height, metrics);
 
-        // One glyphon buffer per visible line. Line count is bounded by the
-        // window height, so this stays small however large the file is.
-        let mut buffers: Vec<(TextBuffer, f32, f32, Color)> = Vec::new();
+        // One glyphon buffer per run. Runs are bounded by the window's cells,
+        // so this stays small however large the file is.
         let text_metrics = TextMetrics::new(metrics.font_size, metrics.line_height);
-        let family = session.document.settings.font_family.clone();
-        let attrs = Attrs::new().family(Family::Name(&family));
-
-        for line in &laid_out.lines {
-            if !line.gutter.is_empty() {
-                let mut buffer = TextBuffer::new(&mut self.font_system, text_metrics);
-                buffer.borrow_with(&mut self.font_system).set_text(
-                    &line.gutter,
-                    &attrs,
-                    Shaping::Advanced,
-                    None,
-                );
-                let color = if line.is_cursor_line {
-                    laid_out.colors.gutter_active
-                } else {
-                    laid_out.colors.gutter
-                };
-                buffers.push((buffer, metrics.padding, line.y, to_glyphon(color)));
-            }
-            let mut buffer = TextBuffer::new(&mut self.font_system, text_metrics);
-            let spans = recolored_spans(&line.text, &line.recolored);
-            buffer.borrow_with(&mut self.font_system).set_rich_text(
-                spans.iter().map(|(text, color)| {
-                    let attrs = attrs.clone();
-                    let attrs = match color {
-                        Some(color) => attrs.color(to_glyphon(*color)),
-                        None => attrs,
-                    };
-                    (text.as_str(), attrs)
-                }),
-                &attrs,
-                Shaping::Advanced,
-                None,
-            );
-            buffers.push((
-                buffer,
-                laid_out.text_left,
-                line.y,
-                to_glyphon(laid_out.colors.foreground),
-            ));
-        }
-
-        // The chrome uses the gutter colour so it is distinguishable from
-        // document text.
-        for line in &laid_out.chrome {
-            let mut buffer = TextBuffer::new(&mut self.font_system, text_metrics);
-            buffer.borrow_with(&mut self.font_system).set_text(
-                &line.text,
-                &attrs,
-                Shaping::Advanced,
-                None,
-            );
-            buffers.push((buffer, line.x, line.y, to_glyphon(laid_out.colors.gutter)));
+        let attrs = Attrs::new().family(family.as_family());
+        let mut buffers: Vec<(TextBuffer, f32, f32, Color)> = Vec::with_capacity(grid.runs.len());
+        for run in &grid.runs {
+            let attrs = if run.italic {
+                attrs.clone().style(Style::Italic)
+            } else {
+                attrs.clone()
+            };
+            let buffer = shaped_buffer(&mut self.font_system, &run.text, &attrs, text_metrics);
+            buffers.push((buffer, run.x, run.y, to_glyphon(run.fg)));
         }
 
         let bounds = TextBounds {
@@ -286,12 +255,8 @@ impl Gpu {
                 &mut self.swash,
             )
             .context("could not prepare text for drawing")?;
-        let rectangles = crate::quads::vertices(
-            &crate::quads::rectangles(&laid_out),
-            width,
-            height,
-            self.config.format.is_srgb(),
-        );
+        let rectangles =
+            crate::quads::vertices(&grid.quads, width, height, self.config.format.is_srgb());
         self.quads.prepare(&self.device, &self.queue, &rectangles);
 
         use wgpu::CurrentSurfaceTexture;
@@ -319,7 +284,7 @@ impl Gpu {
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: None });
         {
-            let background = laid_out.colors.background;
+            let background = grid.background;
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("deco text"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -367,10 +332,44 @@ fn srgb_to_linear(value: u8) -> f64 {
 
 struct App<'a> {
     session: &'a mut Session,
+    /// What the driver starts with; taken when the window opens.
+    options: Option<Options>,
+    /// The frontend-independent event core the terminal frontend also uses:
+    /// what a key does, files, language servers, Git, terminals.
+    driver: Option<Driver>,
     gpu: Option<Gpu>,
     modifiers: ModifiersState,
     started: Instant,
     error: Option<anyhow::Error>,
+    /// The pointer's position in the window, in physical pixels.
+    pointer: Option<(f32, f32)>,
+    /// The button held, so a move is a drag.
+    held: Option<Button>,
+    /// The cell the last mouse event was reported at, so a move within one
+    /// cell is not reported again.
+    last_cell: Option<(u16, u16)>,
+    /// Wheel movement in rows not yet reported, from a touchpad that scrolls
+    /// by pixels.
+    wheel_rows: f32,
+    /// Where to state what each frame drew, when a harness asked for it.
+    report: Option<crate::report::Report>,
+}
+
+impl App<'_> {
+    fn now_ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
+    /// The grid size for the window as it is now, telling the driver when
+    /// it changed.
+    fn fit(&mut self) {
+        let (Some(gpu), Some(driver)) = (self.gpu.as_mut(), self.driver.as_mut()) else {
+            return;
+        };
+        let metrics = gpu.metrics(self.session);
+        let (cols, rows) = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
+        driver.resize(self.session, cols, rows);
+    }
 }
 
 impl ApplicationHandler for App<'_> {
@@ -387,7 +386,17 @@ impl ApplicationHandler for App<'_> {
             .map_err(anyhow::Error::from)
             .and_then(|window| Gpu::new(Arc::new(window)))
         {
-            Ok(gpu) => self.gpu = Some(gpu),
+            Ok(mut gpu) => {
+                let metrics = gpu.metrics(self.session);
+                let size = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
+                let options = Options {
+                    size,
+                    ..self.options.take().unwrap_or_default()
+                };
+                self.driver = Some(Driver::start(self.session, options));
+                gpu.window.request_redraw();
+                self.gpu = Some(gpu);
+            }
             Err(error) => {
                 // Return the error instead of panicking, so the user sees
                 // "no GPU adapter was found" instead of a backtrace.
@@ -398,176 +407,257 @@ impl ApplicationHandler for App<'_> {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
-        let Some(gpu) = self.gpu.as_mut() else { return };
-
+        if self.gpu.is_none() || self.driver.is_none() {
+            return;
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::ModifiersChanged(modifiers) => self.modifiers = modifiers.state(),
             WindowEvent::Resized(size) => {
-                gpu.resize(size.width, size.height);
-                let metrics = gpu.metrics(self.session);
-                self.session.resize(
-                    (size.width as f32 / metrics.cell_width) as usize,
-                    (size.height as f32 / metrics.line_height) as usize,
-                );
-                gpu.window.request_redraw();
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.resize(size.width, size.height);
+                }
+                self.fit();
+                self.request_redraw();
+            }
+            // A different monitor or a changed system scale: the font's size in
+            // pixels changes, so the grid does.
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.fit();
+                self.request_redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let Some(chord) = chord_from_event(&event, self.modifiers) else {
                     return;
                 };
-                let now_ms = self.started.elapsed().as_millis() as u64;
-                match self.session.handle_chord(chord, now_ms) {
-                    Outcome::Quit => event_loop.exit(),
-                    Outcome::Save => {
-                        if let Err(error) = save(self.session) {
-                            self.session.status = Some(error.to_string());
-                        }
+                let now_ms = self.now_ms();
+                let Some(driver) = self.driver.as_mut() else {
+                    return;
+                };
+                match driver.key(self.session, chord, now_ms) {
+                    Ok(Flow::Quit) => event_loop.exit(),
+                    Ok(Flow::Continue) => {}
+                    Err(error) => {
+                        // A failed local save: reported, as the terminal
+                        // frontend reports it when it exits.
+                        self.error = Some(error);
+                        event_loop.exit();
                     }
-                    Outcome::Revert => {
-                        let target = self.session.document.path.clone();
-                        let encoding = self.session.document.encoding;
-                        match target.as_deref().map(|path| read_file(path, encoding)) {
-                            Some(Ok((text, read_in))) => {
-                                // Saved back the way it was read now.
-                                self.session.document.encoding = read_in;
-                                if let Outcome::Message(report) = self.session.revert_to(&text) {
-                                    self.session.status = Some(report);
-                                }
-                            }
-                            Some(Err(error)) => {
-                                let path = target.unwrap_or_default();
-                                self.session.status =
-                                    Some(format!("could not read {}: {error}", path.display()));
-                            }
-                            None => {}
-                        }
-                    }
-                    Outcome::SaveAll => {
-                        // The core runs the loop and builds the report. This
-                        // frontend only performs the write, so both frontends
-                        // report the same batch identically.
-                        if let Outcome::Message(report) = self.session.save_all(write_file) {
-                            self.session.status = Some(report);
-                        }
-                    }
-                    // Frontend commands such as quick open are passed to the
-                    // frontend by design. This frontend cannot draw their UI, so
-                    // it shows a status message instead of ignoring the key.
-                    Outcome::Frontend(command) => {
-                        self.session.status =
-                            Some(format!("{command} is only in the terminal frontend so far"));
-                    }
-                    // The integrated terminal is drawn only by the terminal
-                    // frontend so far.
-                    Outcome::StartTerminal { id, .. } => self.session.terminal_failed(
-                        id,
-                        "the terminal is only in the terminal frontend so far",
-                    ),
-                    _ => {}
                 }
-                refuse_overlays(self.session);
-                gpu.window.request_redraw();
+                // The font may have changed with a setting the key changed.
+                self.fit();
+                self.request_redraw();
             }
-            WindowEvent::RedrawRequested => {
-                if let Err(error) = gpu.draw(self.session) {
-                    self.error = Some(error);
-                    event_loop.exit();
+            WindowEvent::RedrawRequested => self.redraw(event_loop),
+            WindowEvent::CursorMoved { position, .. } => {
+                self.pointer = Some((position.x as f32, position.y as f32));
+                let action = match self.held {
+                    Some(button) => Action::Drag(button),
+                    None => Action::Move,
+                };
+                self.pointer_event(event_loop, action, true);
+            }
+            // With a button held, the last position is kept: the release, or
+            // a drag the platform still reports, belongs to that press and is
+            // reported at the grid's nearest edge.
+            WindowEvent::CursorLeft { .. } => {
+                if self.held.is_none() {
+                    self.pointer = None;
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let button = match button {
+                    winit::event::MouseButton::Left => Button::Left,
+                    winit::event::MouseButton::Middle => Button::Middle,
+                    winit::event::MouseButton::Right => Button::Right,
+                    _ => return,
+                };
+                let action = match state {
+                    ElementState::Pressed => {
+                        self.held = Some(button);
+                        Action::Press(button)
+                    }
+                    ElementState::Released => {
+                        self.held = None;
+                        Action::Release(button)
+                    }
+                };
+                self.pointer_event(event_loop, action, false);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let rows = match delta {
+                    // A notch of a wheel is one step, as a terminal reports it.
+                    MouseScrollDelta::LineDelta(_, y) => -y,
+                    MouseScrollDelta::PixelDelta(position) => {
+                        let line = self
+                            .gpu
+                            .as_mut()
+                            .map_or(16.0, |gpu| gpu.metrics(self.session).line_height);
+                        -(position.y as f32) / line
+                    }
+                };
+                self.wheel_rows += rows;
+                while self.wheel_rows.abs() >= 1.0 {
+                    let action = if self.wheel_rows > 0.0 {
+                        self.wheel_rows -= 1.0;
+                        Action::ScrollDown
+                    } else {
+                        self.wheel_rows += 1.0;
+                        Action::ScrollUp
+                    };
+                    self.pointer_event(event_loop, action, false);
                 }
             }
             _ => {}
         }
     }
-}
 
-/// Closes any bar or prompt a command opened.
-///
-/// This frontend cannot draw them yet. It has no status bar or other chrome. An
-/// invisible widget that holds keyboard focus would make the editor appear
-/// unresponsive. `ctrl+f`, `ctrl+g` and `ctrl+shift+p` therefore close the
-/// widget and set a status message.
-fn refuse_overlays(session: &mut Session) {
-    if session.find.visible() {
-        session.find.close();
-        session.status = Some("the find bar is only in the terminal frontend so far".to_owned());
-    }
-    if let Some(prompt) = session.prompt.take() {
-        // Name the prompt by its kind so the message identifies the correct
-        // prompt, for example a save-as prompt rather than the command palette.
-        session.status = Some(format!(
-            "{} is only in the terminal frontend so far",
-            prompt.kind().describe()
-        ));
-    }
-}
-
-/// Writes the open document to disk.
-fn write_file(
-    path: &std::path::Path,
-    contents: &str,
-    encoding: deco_encoding::Encoding,
-) -> std::result::Result<(), String> {
-    let bytes = deco_encoding::encode(contents, encoding)
-        .map_err(|error| format!("{}: not saved: {error}", path.display()))?;
-    std::fs::write(path, bytes).map_err(|error| format!("{}: {error}", path.display()))
-}
-
-/// Reads `path` in `encoding`, unless a byte order mark says otherwise, and
-/// returns the encoding used with the text.
-fn read_file(
-    path: &std::path::Path,
-    encoding: deco_encoding::Encoding,
-) -> std::result::Result<(String, deco_encoding::Encoding), String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    deco_encoding::decode(&bytes, encoding).map_err(|error| error.to_string())
-}
-
-/// Writes the open document to disk, only ever to its own path.
-///
-/// See the terminal frontend's `save` for why there is no fallback to the file
-/// deco was started with.
-fn save(session: &mut Session) -> Result<()> {
-    match session.document.path.clone() {
-        Some(path) => {
-            write_file(&path, &session.save_contents(), session.document.encoding)
-                .map_err(anyhow::Error::msg)?;
-            session.mark_saved();
-            session.status = Some(format!("Saved {}", path.display()));
+    /// Between events: what the language servers, Git and the terminals sent,
+    /// and the auto-save check, then a wake-up after the driver's interval.
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let now_ms = self.now_ms();
+        let Some(driver) = self.driver.as_mut() else {
+            return;
+        };
+        if let Err(error) = driver.idle(self.session, now_ms) {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
         }
-        None => session.status = Some("This document has no filename yet".to_owned()),
+        // The terminal frontend writes copies to the terminal's clipboard with
+        // OSC 52. A window has no terminal to write to, so copies stay inside
+        // deco; the sequence is taken so it does not build up.
+        let _ = driver.terminal_output(self.session);
+        let interval = driver.poll_interval();
+        if driver.needs_redraw() {
+            self.request_redraw();
+        }
+        event_loop.set_control_flow(ControlFlow::WaitUntil(Instant::now() + interval));
     }
-    Ok(())
 }
 
-/// Opens a window and runs the editor in it.
-///
-/// Takes no starting path. It previously took one as a save fallback for a
-/// document without a path, which silently overwrote the starting file once
-/// tabs existed. This frontend has no other use for it: it has no quick open and no
-/// workspace.
-pub fn run(session: &mut Session) -> Result<()> {
-    // This frontend lays out one document line per row, so the session must not
-    // wrap. Otherwise it would scroll and move the caret by rows that are not
-    // drawn. This is set once here instead of rejecting `alt+z`, because
-    // `editor.wordWrap` is a setting and must have no effect where it is not
-    // supported.
-    session.frontend_wraps = false;
+impl App<'_> {
+    /// Reports a mouse event at the pointer's cell to the driver. A move
+    /// within the cell of the last report is not reported again.
+    ///
+    /// A press, a move or the wheel outside the grid is not reported. A drag
+    /// or a release there is reported at the nearest edge cell, because it
+    /// ends or continues a press made inside: dropped, the session would keep
+    /// the drag and a program in the terminal would never see the release.
+    fn pointer_event(&mut self, event_loop: &ActiveEventLoop, action: Action, is_move: bool) {
+        let now_ms = self.now_ms();
+        let (Some(gpu), Some(driver), Some((x, y))) =
+            (self.gpu.as_mut(), self.driver.as_mut(), self.pointer)
+        else {
+            return;
+        };
+        let metrics = gpu.metrics(self.session);
+        let size = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
+        let cell = match action {
+            Action::Drag(_) | Action::Release(_) => Some(metrics.nearest_cell(x, y, size)),
+            _ => metrics.cell_at(x, y, size),
+        };
+        let Some((col, row)) = cell else {
+            return;
+        };
+        if is_move && self.last_cell == Some((col, row)) {
+            return;
+        }
+        self.last_cell = Some((col, row));
+        let event = Mouse {
+            action,
+            col,
+            row,
+            shift: self.modifiers.shift_key(),
+            alt: self.modifiers.alt_key(),
+            ctrl: self.modifiers.control_key(),
+        };
+        match driver.mouse(self.session, event, now_ms) {
+            Ok(Flow::Quit) => event_loop.exit(),
+            Ok(Flow::Continue) => {}
+            Err(error) => {
+                self.error = Some(error);
+                event_loop.exit();
+            }
+        }
+        if driver.needs_redraw() {
+            gpu.window.request_redraw();
+        }
+    }
 
+    fn request_redraw(&self) {
+        if let Some(gpu) = &self.gpu {
+            gpu.window.request_redraw();
+        }
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        let (Some(gpu), Some(driver)) = (self.gpu.as_mut(), self.driver.as_mut()) else {
+            return;
+        };
+        let frame = driver.frame(self.session);
+        let metrics = gpu.metrics(self.session);
+        let background = self
+            .session
+            .theme
+            .color("editor.background")
+            .unwrap_or(Rgba::BLACK);
+        let caret = crate::grid::caret_for(self.session);
+        let grid = crate::grid::grid(&frame, metrics, background, Some(caret));
+        let family = gpu.family(&self.session.document.settings.font_family);
+        gpu.window
+            .set_title(&format!("{} — deco", self.session.document.title()));
+        if let Err(error) = gpu.draw(&grid, &family, metrics) {
+            self.error = Some(error);
+            event_loop.exit();
+            return;
+        }
+        if let Some(report) = self.report.as_mut() {
+            let size = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
+            report.frame_drawn(metrics, size);
+        }
+    }
+}
+
+/// Runs the GPU frontend: a window that shows the editor the terminal
+/// frontend shows, driven by the same [`Driver`].
+///
+/// `started_with` and `remote` are what [`deco_tui::run_with`] takes: the
+/// file deco was started with, and the connection when every file is on
+/// another machine.
+pub fn run(
+    session: &mut Session,
+    started_with: Option<PathBuf>,
+    remote: Option<RemoteSession>,
+) -> Result<()> {
     let event_loop = EventLoop::new().context("could not start the window event loop")?;
-    // Wait for input rather than spinning: an editor at rest should use no CPU.
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let mut app = App {
         session,
+        options: Some(Options {
+            started_with,
+            remote,
+            ..Options::default()
+        }),
+        driver: None,
         gpu: None,
         modifiers: ModifiersState::empty(),
         started: Instant::now(),
         error: None,
+        pointer: None,
+        held: None,
+        last_cell: None,
+        wheel_rows: 0.0,
+        report: crate::report::Report::from_env(),
     };
-    event_loop
+    let ran = event_loop
         .run_app(&mut app)
-        .context("the window event loop failed")?;
-
+        .context("the window event loop failed");
+    if let Some(driver) = app.driver.as_mut() {
+        driver.shutdown();
+    }
+    ran?;
     match app.error {
         Some(error) => Err(error),
         None => Ok(()),
@@ -579,25 +669,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn recoloured_ranges_split_a_line_and_the_later_range_wins() {
-        let white = Rgba::new(255, 255, 255, 255);
-        let black = Rgba::new(0, 0, 0, 255);
-        let spans = recolored_spans("hello", &[(1..4, black), (2..3, white)]);
-        assert_eq!(
-            spans,
-            [
-                ("h".to_owned(), None),
-                ("e".to_owned(), Some(black)),
-                ("l".to_owned(), Some(white)),
-                ("l".to_owned(), Some(black)),
-                ("o".to_owned(), None),
-            ]
+    fn a_run_is_laid_out_before_glyphon_reads_it() {
+        let mut font_system = FontSystem::new();
+        let buffer = shaped_buffer(
+            &mut font_system,
+            "hello",
+            &Attrs::new(),
+            TextMetrics::new(14.0, 19.0),
         );
-        // A range past the end, as for a caret at the end of a line, is cut.
-        assert_eq!(
-            recolored_spans("ab", &[(2..3, black)]),
-            [("ab".to_owned(), None)]
-        );
+        // Read without a font system, as glyphon reads it.
+        assert!(buffer.layout_runs().next().is_some());
     }
 
     #[test]
@@ -612,39 +693,5 @@ mod tests {
         assert!((srgb_to_linear(255) - 1.0).abs() < 1e-9);
         // And is monotonic in between.
         assert!(srgb_to_linear(128) > srgb_to_linear(64));
-    }
-
-    #[test]
-    fn saving_an_untitled_document_says_so_instead_of_failing_silently() {
-        let mut session = Session::with_defaults();
-        save(&mut session).unwrap();
-        assert!(session.status.as_deref().unwrap().contains("no filename"));
-    }
-
-    #[test]
-    fn the_find_bar_is_refused_rather_than_left_invisible() {
-        let mut session = Session::with_defaults();
-        session.run("actions.find", None, 0);
-        assert!(session.find.visible());
-        refuse_overlays(&mut session);
-        assert!(!session.find.visible());
-        assert!(session.status.as_deref().unwrap().contains("terminal"));
-    }
-
-    #[test]
-    fn the_command_palette_is_refused_too() {
-        let mut session = Session::with_defaults();
-        session.run("workbench.action.showCommands", None, 0);
-        assert!(session.prompt.is_some());
-        refuse_overlays(&mut session);
-        assert!(session.prompt.is_none());
-        assert!(session.status.as_deref().unwrap().contains("palette"));
-    }
-
-    #[test]
-    fn refusing_is_a_no_op_when_nothing_was_opened() {
-        let mut session = Session::with_defaults();
-        refuse_overlays(&mut session);
-        assert!(session.status.is_none(), "nothing to report");
     }
 }
