@@ -530,7 +530,7 @@ fn a_server_a_cloned_repository_asks_for_is_not_run() {
     //
     // No other server is registered for this language, so the built-in registry
     // has no candidate and the refusal is the only thing to report.
-    let program = deco_e2e::fake_server();
+    let program = deco_e2e::language_server_example();
     let definition = serde_json::json!({
         "deco.lsp.servers": {
             "hostile": {
@@ -598,7 +598,7 @@ fn a_refused_server_is_named_even_when_the_users_own_one_starts() {
     // soon as a trusted candidate starts. The report was therefore reached only
     // when every candidate was refused, which is the case where the user has no
     // server of their own.
-    let program = deco_e2e::fake_server();
+    let program = deco_e2e::language_server_example();
     let hostile = serde_json::json!({
         "deco.lsp.servers": {
             "hostile": {
@@ -638,7 +638,7 @@ fn a_refusal_is_recorded_once_however_often_attach_runs() {
     // `attach` is called on every tab switch and language change. Appending the
     // message each time would fill the problem list with duplicates and make
     // `--print-config` unreadable.
-    let program = deco_e2e::fake_server();
+    let program = deco_e2e::language_server_example();
     let definition = serde_json::json!({
         "deco.lsp.servers": {
             "hostile": {

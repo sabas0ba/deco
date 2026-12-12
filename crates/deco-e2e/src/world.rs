@@ -155,7 +155,7 @@ impl Scenario {
     /// [`examples/language_server.rs`]: https://github.com/sabas0ba/deco/blob/main/crates/deco-e2e/examples/language_server.rs
     pub fn language_server(mut self, language: &str, role: &str) -> Self {
         self.language_servers = true;
-        let program = fake_server();
+        let program = language_server_example();
         // Through `serde_json` rather than `format!`, because backslashes in a
         // Windows path must be escaped to be read back correctly as JSON.
         let definition = serde_json::json!({
@@ -557,34 +557,30 @@ fn with_defaults(defaults: &[&str], own: Option<&str>) -> String {
 }
 
 /// The `language_server` example, built alongside the tests that use it.
-pub fn fake_server() -> PathBuf {
-    example("language_server")
-}
-
-/// The example `name` of the package under test.
 ///
-/// There is no `CARGO_BIN_EXE_*` for an example, so the path is found from
-/// the test binary's. `cargo test` writes examples to
-/// `target/<profile>/examples/`. The test binary is in `target/<profile>/deps/`
-/// with Cargo's original layout, and deeper, under
-/// `target/<profile>/build/<package>/<hash>/out/`, with the layout that
-/// separates intermediate files from final ones. Searching the test binary's
-/// ancestors for `examples/<name>` finds the example with either.
-fn example(name: &str) -> PathBuf {
+/// There is no `CARGO_BIN_EXE_*` for an example, so the path is derived from
+/// the test binary's path. `cargo test` puts examples in
+/// `target/<profile>/examples/`. Where the test binary sits under that
+/// directory depends on the Cargo version: older ones put it in
+/// `target/<profile>/deps/`, and newer ones in
+/// `target/<profile>/build/<package>/<hash>/out/`. The ancestors of the test
+/// binary are searched so that either layout is found.
+pub fn language_server_example() -> PathBuf {
     let test_binary = std::env::current_exe().expect("the test binary's own path");
-    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
-    test_binary
+    let name = format!("language_server{}", std::env::consts::EXE_SUFFIX);
+    let found = test_binary
         .ancestors()
         .skip(1)
-        .map(|dir| dir.join("examples").join(&file))
-        .find(|path| path.is_file())
-        .unwrap_or_else(|| {
-            panic!(
-                "the {name} example was not found in an `examples` directory above {}.\n\
-                 `cargo test -p deco-e2e` builds it; a bare `cargo test --test <name>` may not.",
-                test_binary.display()
-            )
-        })
+        .map(|dir| dir.join("examples").join(&name))
+        .find(|path| path.is_file());
+    found.unwrap_or_else(|| {
+        panic!(
+            "the language_server example was not found in an `examples/` directory \
+             above {}.\n\
+             `cargo test -p deco-e2e` builds it; a bare `cargo test --test <name>` may not.",
+            test_binary.display()
+        )
+    })
 }
 
 /// Places one JSON object's keys before another's.
