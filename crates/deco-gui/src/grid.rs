@@ -494,9 +494,15 @@ mod shared {
 
     use super::*;
 
+    /// With the Linux keymap, whatever the host, because the test presses
+    /// `ctrl+shift+p`, which macOS binds to `cmd`.
     #[test]
     fn the_window_shows_the_chrome_the_terminal_frontend_shows() {
-        let mut session = Session::with_defaults();
+        let mut session = Session::new(
+            deco_config::Settings::with_defaults(),
+            None,
+            deco_keymap::Platform::Linux,
+        );
         session.open(std::path::PathBuf::from("/w/notes.txt"), "hello\n");
         let mut driver = deco_tui::Driver::start(
             &mut session,
