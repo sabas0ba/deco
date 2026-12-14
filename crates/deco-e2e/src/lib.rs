@@ -57,4 +57,4 @@ mod world;
 
 pub use editor::Editor;
 pub use screen::Screen;
-pub use world::Scenario;
+pub use world::{language_server_example, Scenario};

@@ -337,7 +337,10 @@ fn an_action_with_no_edit_is_resolved_before_it_is_applied() {
 }
 
 #[test]
-fn an_action_that_only_runs_a_server_command_is_refused_by_name() {
+fn an_action_that_only_runs_a_server_command_applies_the_edit_the_command_sends() {
+    // The fourth entry is a bare `Command`. The server carries it out by
+    // sending a `workspace/applyEdit` request while the command is running,
+    // and answers the command only after the editor has answered that.
     let scenario = project("lsp-code-action-command", "full");
     let mut editor = started(&scenario);
 
@@ -345,21 +348,40 @@ fn an_action_that_only_runs_a_server_command_is_refused_by_name() {
     editor.settle_until("the action list", |editor| {
         editor.session().prompt.is_some()
     });
-    // The fourth entry: a bare `Command`.
     editor.press_times("down", 3);
     editor.press("enter");
-    editor.settle_until("the refusal", |editor| {
+    editor.settle_until("the command's edit", |editor| editor.is_dirty());
+    assert!(
+        editor.text().starts_with("use std::fmt;\n"),
+        "{:?}",
+        editor.text()
+    );
+    editor.settle_until("the command to finish", |editor| {
         editor
             .status()
-            .is_some_and(|line| line.contains("was not applied"))
+            .is_some_and(|line| line.contains("Organize imports") && !line.contains("running"))
     });
+}
 
-    let status = editor.status().unwrap_or_default().to_owned();
+#[test]
+fn an_edit_the_server_sends_on_its_own_is_declined() {
+    // Outside a command the user chose, a server's request to change files
+    // is answered `applied: false`, and the document is left alone.
+    let scenario = project("lsp-unsolicited-edit", "unsolicited-edit");
+    let mut editor = started(&scenario);
+    // The server sent the edit when the document was opened. A definition
+    // request sent now is answered after it, so once the caret has moved the
+    // edit has been read and answered.
+    editor.press("f12");
+    editor.settle_until("the caret to move", |editor| {
+        editor.session().view.selections.primary().active.line == 2
+    });
+    assert!(!editor.is_dirty());
     assert!(
-        status.contains("example.organizeImports"),
-        "the refusal should name the command it cannot run: {status}"
+        editor.text().starts_with("fn main()"),
+        "{:?}",
+        editor.text()
     );
-    assert!(!editor.is_dirty(), "and nothing should have changed");
 }
 
 #[test]
@@ -508,13 +530,7 @@ fn a_server_a_cloned_repository_asks_for_is_not_run() {
     //
     // No other server is registered for this language, so the built-in registry
     // has no candidate and the refusal is the only thing to report.
-    let program = std::env::current_exe()
-        .expect("this test binary")
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target/<profile>")
-        .join("examples")
-        .join(format!("language_server{}", std::env::consts::EXE_SUFFIX));
+    let program = deco_e2e::language_server_example();
     let definition = serde_json::json!({
         "deco.lsp.servers": {
             "hostile": {
@@ -582,13 +598,7 @@ fn a_refused_server_is_named_even_when_the_users_own_one_starts() {
     // soon as a trusted candidate starts. The report was therefore reached only
     // when every candidate was refused, which is the case where the user has no
     // server of their own.
-    let program = std::env::current_exe()
-        .expect("this test binary")
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target/<profile>")
-        .join("examples")
-        .join(format!("language_server{}", std::env::consts::EXE_SUFFIX));
+    let program = deco_e2e::language_server_example();
     let hostile = serde_json::json!({
         "deco.lsp.servers": {
             "hostile": {
@@ -628,13 +638,7 @@ fn a_refusal_is_recorded_once_however_often_attach_runs() {
     // `attach` is called on every tab switch and language change. Appending the
     // message each time would fill the problem list with duplicates and make
     // `--print-config` unreadable.
-    let program = std::env::current_exe()
-        .expect("this test binary")
-        .parent()
-        .and_then(|deps| deps.parent())
-        .expect("target/<profile>")
-        .join("examples")
-        .join(format!("language_server{}", std::env::consts::EXE_SUFFIX));
+    let program = deco_e2e::language_server_example();
     let definition = serde_json::json!({
         "deco.lsp.servers": {
             "hostile": {
@@ -664,4 +668,50 @@ fn a_refusal_is_recorded_once_however_often_attach_runs() {
         .filter(|problem| problem.contains("hostile"))
         .count();
     assert_eq!(mentions, 1, "{:?}", editor.problems());
+}
+
+/// The server's copy of the document, from the diagnostic the role
+/// `incremental` reports it in: how many ranges the last change carried, and
+/// the text.
+fn server_copy(editor: &Editor) -> Option<(usize, String)> {
+    let message = editor
+        .session()
+        .diagnostics_at(deco_core::position::Position::new(0, 0))
+        .iter()
+        .find(|d| d.source.as_deref() == Some("copy"))?
+        .message
+        .clone();
+    let (ranges, text) = message.split_once('|')?;
+    let ranges = ranges.strip_prefix("ranges=")?.parse().ok()?;
+    Some((ranges, text.replace("\\n", "\n")))
+}
+
+#[test]
+fn a_server_that_asks_for_ranges_gets_them_and_keeps_the_same_text() {
+    let scenario = project("lsp-incremental", "incremental");
+    let mut editor = started(&scenario);
+
+    // Typing, a deletion, several carets at once and text outside the BMP,
+    // whose UTF-16 positions differ from its character positions.
+    editor.press("ctrl+end").type_text("// 😀 é\n");
+    editor.press("ctrl+home").press("shift+end").press("delete");
+    editor
+        .press("ctrl+home")
+        .press("ctrl+alt+down")
+        .type_text("x");
+    editor.settle_until("the server's copy to match", |editor| {
+        server_copy(editor).is_some_and(|(_, text)| text == editor.text())
+    });
+    let (ranges, _) = server_copy(&editor).unwrap();
+    assert!(ranges > 0, "ranges were sent, not the whole text");
+
+    // An undo is not recorded as ranges, so the whole text goes.
+    editor.press("ctrl+z");
+    editor.settle_until("the copy after an undo", |editor| {
+        server_copy(editor).is_some_and(|(ranges, text)| ranges == 0 && text == editor.text())
+    });
+    editor.type_text("y");
+    editor.settle_until("ranges again", |editor| {
+        server_copy(editor).is_some_and(|(ranges, text)| ranges > 0 && text == editor.text())
+    });
 }

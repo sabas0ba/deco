@@ -20,9 +20,12 @@ pub mod extensions;
 pub mod files;
 pub mod keys;
 pub mod lsp;
+pub mod mouse;
 pub mod render;
 pub mod scm;
 pub mod suggest;
+pub mod terminal;
+pub mod text_file;
 pub mod themes;
 
 pub use app::{run, run_with, Driver, Flow, Options, RemoteSession};

@@ -1,0 +1,35 @@
+# Opens a file in the window and exercises drawing, the keyboard and the
+# mouse: the palette, the side bar, a click, a double-click, the wheel, typing
+# and saving.
+open notes.txt
+shot opened
+
+key ctrl+shift+p
+type toggle
+shot palette
+key Escape
+
+key ctrl+b
+shot side-bar
+key ctrl+b
+
+# Column 0 is the gutter; the text starts a few columns in. A double-click
+# selects the word under it, and typing replaces it.
+double-click 8 0
+type ALPHA
+shot word-replaced
+
+scroll down 20 10 5
+shot scrolled
+
+key ctrl+Home
+click 7 1
+type inserted-
+shot typed
+
+key ctrl+s
+shot saved
+quit ctrl+q
+
+expect notes.txt ALPHA beta gamma
+expect notes.txt inserted

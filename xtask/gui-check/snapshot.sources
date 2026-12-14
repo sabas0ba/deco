@@ -1,0 +1,22 @@
+# The Debian archive as it was at one instant, so that every build of the image
+# installs the same package versions. `cargo xtask gui-check` documents how to
+# move the instant. snapshot.debian.org serves the archive over plain HTTP;
+# apt verifies each index against the archive keyring in the base image.
+#
+# `Check-Valid-Until: no` because a frozen Release file is past its
+# `Valid-Until` date a week after it was published. The signature is still
+# checked; only the expiry is not.
+
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian/20261114T000000Z
+Suites: trixie
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+Check-Valid-Until: no
+
+Types: deb
+URIs: http://snapshot.debian.org/archive/debian-security/20261114T000000Z
+Suites: trixie-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg
+Check-Valid-Until: no

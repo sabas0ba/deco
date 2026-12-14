@@ -79,6 +79,49 @@ pub enum SideBarView {
     SourceControl,
 }
 
+/// Which view the panel is showing.
+///
+/// VS Code's panel holds several views, one at a time, and each command that
+/// shows a view selects it. The output view is not implemented.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelView {
+    /// The [integrated terminal](crate::terminal).
+    #[default]
+    Terminal,
+    /// Every diagnostic in the workspace; see [`crate::markers`].
+    Problems,
+}
+
+/// A press of the primary mouse button, as the mouse methods of [`Session`]
+/// take it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Click {
+    /// How many presses in quick succession made it: 1 places the caret, 2
+    /// selects a word, 3 a line. The frontend counts them, as only it knows
+    /// the time between presses.
+    pub count: u8,
+    /// Shift was held: the selection is extended to the press.
+    pub extend: bool,
+}
+
+impl Click {
+    /// One press, with no modifier.
+    pub const SINGLE: Self = Self {
+        count: 1,
+        extend: false,
+    };
+}
+
+/// A selection being made by dragging in the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TextDrag {
+    /// What the press selected: a caret, a word or a line. The drag keeps it
+    /// selected and adds whole units of the same size on the side it moves to.
+    anchor: deco_core::Range,
+    /// The press count, which decides the unit.
+    count: u8,
+}
+
 /// Which way [`Session::goto_marker`] walks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -191,6 +234,9 @@ pub struct TabLabel {
     pub dirty: bool,
     /// Whether this is the tab on screen.
     pub active: bool,
+    /// Whether the tab is a preview, which a frontend shows in italics as VS
+    /// Code does; see [`Document::preview`].
+    pub preview: bool,
 }
 
 /// How many paths the recency list keeps.
@@ -206,6 +252,11 @@ const MAX_RECENT: usize = 64;
 /// It is not a language ID, so a language-style ID would make
 /// `[deco.language.auto]` look like a working settings key.
 const AUTO_LANGUAGE: &str = "deco.language.auto";
+
+/// The identifiers of the two choices `Change File Encoding` offers first.
+/// Internal to the picker, so deco's own namespace.
+const REOPEN_WITH_ENCODING: &str = "deco.encoding.reopen";
+const SAVE_WITH_ENCODING: &str = "deco.encoding.save";
 
 /// A path with its `.` and `..` segments resolved, without touching the disk.
 ///
@@ -385,6 +436,9 @@ pub struct Session {
     /// The frontend answers a `Revert` with only the file's text, so the session
     /// records which of the two revert commands made the request.
     pending_close: bool,
+    /// The selection a drag in the text is extending, between the press and
+    /// the release.
+    text_drag: Option<TextDrag>,
     /// How a project-wide search matches.
     ///
     /// Separate from the find bar's options, as in VS Code. Sharing them would
@@ -504,6 +558,22 @@ pub struct Session {
     side_bar: bool,
     /// Whether the panel is showing.
     panel: bool,
+    /// The terminals in the panel, in the order they were created.
+    terminals: Vec<crate::terminal::TerminalPanel>,
+    /// Which of `terminals` the panel shows and keys go to.
+    active_terminal: usize,
+    /// The number the next terminal is given.
+    next_terminal_id: u32,
+    /// Whether files can only be read and written as UTF-8, as in a remote
+    /// session, whose server transfers text.
+    utf8_only: bool,
+    /// Which view the panel shows.
+    panel_view: PanelView,
+    /// The file the tree asked to open as a preview, until the frontend opens
+    /// it with [`Session::open`].
+    preview_pending: Option<PathBuf>,
+    /// Every diagnostic published for the workspace, for the problems view.
+    markers: crate::markers::Markers,
     /// Which region has the keyboard.
     focus: Focus,
     /// File operations that can be taken back, most recent last.
@@ -745,6 +815,7 @@ impl Session {
             document,
             view: View::default(),
             pending_close: false,
+            text_drag: None,
             search_options: deco_core::search::SearchOptions::default(),
             quit_refused: false,
             split_view: None,
@@ -768,6 +839,13 @@ impl Session {
             problems,
             side_bar: false,
             panel: false,
+            terminals: Vec::new(),
+            active_terminal: 0,
+            next_terminal_id: 1,
+            utf8_only: false,
+            panel_view: PanelView::default(),
+            preview_pending: None,
+            markers: crate::markers::Markers::default(),
             focus: Focus::Editor,
             explorer: None,
             explorer_undo: Vec::new(),
@@ -802,13 +880,34 @@ impl Session {
 
     /// Replaces the open document.
     pub fn open(&mut self, path: PathBuf, text: &str) {
+        // Whether the tree asked for this file as a preview. Any other way of
+        // opening it, such as quick open, opens it kept.
+        let preview = self
+            .preview_pending
+            .take()
+            .is_some_and(|pending| normalise(&pending) == normalise(&path));
+
         // Switch to a file that is already open instead of opening it twice. Two
         // tabs for one file would be two divergent copies, and the last save
         // would overwrite the other without warning.
         if let Some(index) = self.tab_of(&path) {
             self.switch_to(index);
+            // Opened again other than as a preview: kept, as VS Code keeps a
+            // preview opened a second time.
+            if !preview {
+                self.document.preview = false;
+            }
             self.refresh_context();
             return;
+        }
+
+        // A preview replaces the previous preview, unless that one has been
+        // edited since, which keeps it.
+        if preview {
+            if let Some(index) = self.preview_tab() {
+                self.switch_to(index);
+                self.close_active_tab();
+            }
         }
 
         let language = crate::document::language_for_path(&path);
@@ -853,10 +952,39 @@ impl Session {
         if !carried_query.is_empty() {
             self.find.set_query(carried_query);
         }
+        self.document.preview = preview;
         // A different file can have a different gutter width, which changes the
         // text width.
         self.relayout();
         self.refresh_context();
+    }
+
+    /// The display index of the tab holding an unedited preview, if any.
+    fn preview_tab(&self) -> Option<usize> {
+        let is_preview = |document: &Document| document.preview && !document.dirty;
+        if let Some(index) = self.left.iter().position(|tab| is_preview(&tab.document)) {
+            return Some(index);
+        }
+        if is_preview(&self.document) {
+            return Some(self.left.len());
+        }
+        self.right
+            .iter()
+            .position(|tab| is_preview(&tab.document))
+            .map(|index| self.left.len() + 1 + index)
+    }
+
+    /// Whether `workbench.editor.enablePreview` lets the tree open previews.
+    fn previews_enabled(&self) -> bool {
+        self.settings
+            .get_bool("workbench.editor.enablePreview", None)
+            .unwrap_or(true)
+    }
+
+    /// `workbench.action.keepEditor`: the active tab stops being a preview.
+    fn keep_editor(&mut self) -> Outcome {
+        self.document.preview = false;
+        Outcome::Handled
     }
 
     /// Whether the active tab is an untitled document nobody has typed into.
@@ -908,6 +1036,7 @@ impl Session {
                         title: comparison.left.label.to_owned(),
                         dirty: false,
                         active: !comparison.focused_right,
+                        preview: false,
                     }],
                     focused: !comparison.focused_right,
                     comparison: Some(ComparisonPane {
@@ -924,6 +1053,7 @@ impl Session {
                         title: comparison.right.label.to_owned(),
                         dirty: false,
                         active: comparison.focused_right,
+                        preview: false,
                     }],
                     focused: comparison.focused_right,
                     comparison: Some(ComparisonPane {
@@ -984,6 +1114,7 @@ impl Session {
             title: document.title(),
             dirty: document.dirty,
             active,
+            preview: document.preview,
         };
         let mut labels: Vec<TabLabel> = self
             .left
@@ -1298,8 +1429,38 @@ impl Session {
     /// the complete set for a document each time, and an empty set means there
     /// are no problems.
     pub fn set_diagnostics(&mut self, diagnostics: Vec<deco_lsp::Diagnostic>) {
+        // The problems view lists the open document's problems too, so the two
+        // cannot disagree about it.
+        if let Some(path) = self.document.path.clone() {
+            self.markers.set(normalise(&path), diagnostics.clone());
+        }
         self.diagnostics = diagnostics;
         self.refresh_context();
+    }
+
+    /// Replaces the problems of any file, for the problems view.
+    ///
+    /// A frontend calls this for every `publishDiagnostics`, including those
+    /// for files that are not open. [`Session::set_diagnostics`] remains the
+    /// way to set the problems of the document on screen.
+    pub fn set_file_diagnostics(&mut self, path: PathBuf, diagnostics: Vec<deco_lsp::Diagnostic>) {
+        self.markers.set(normalise(&path), diagnostics);
+    }
+
+    /// Forgets every file's problems, when the server that published them
+    /// stops and nothing will update them.
+    pub fn clear_file_diagnostics(&mut self) {
+        self.markers.clear();
+    }
+
+    /// Every problem in the workspace, as the problems view lists them.
+    pub fn markers(&self) -> &crate::markers::Markers {
+        &self.markers
+    }
+
+    /// Which view the panel shows.
+    pub fn panel_view(&self) -> PanelView {
+        self.panel_view
     }
 
     /// The diagnostics under a position, worst first.
@@ -1372,6 +1533,11 @@ impl Session {
     /// that a binding gated on `editorHasSelection` becomes active in the same
     /// frame the selection appears.
     pub fn refresh_context(&mut self) {
+        // Editing a preview keeps it, as in VS Code. Checked here because every
+        // command that changes the text ends by refreshing the context.
+        if self.document.dirty {
+            self.document.preview = false;
+        }
         if self
             .document
             .snippet
@@ -1420,6 +1586,31 @@ impl Session {
         self.context
             .set("sideBarFocus", self.focus == Focus::SideBar);
         self.context.set("panelFocus", self.focus == Focus::Panel);
+        // VS Code's keys for the terminal, which its default bindings for
+        // scrolling and pasting use.
+        let terminal_focus = self.focus == Focus::Panel
+            && self.panel_view == PanelView::Terminal
+            && !self.terminals.is_empty();
+        // VS Code's key for the problems view having the keyboard.
+        self.context.set(
+            "problemFocus",
+            self.focus == Focus::Panel && self.panel_view == PanelView::Problems,
+        );
+        self.context.set("terminalFocus", terminal_focus);
+        // VS Code's key for a terminal with text selected, on which its copy
+        // binding depends, so `ctrl+shift+c` reaches the shell otherwise.
+        self.context.set(
+            "terminalTextSelected",
+            terminal_focus
+                && self
+                    .terminal()
+                    .is_some_and(|terminal| terminal.selection().is_some()),
+        );
+        self.context.set(
+            "terminalAltBufferActive",
+            self.terminal()
+                .is_some_and(|terminal| terminal.screen().is_alternate()),
+        );
         // The tree's keys. `filesExplorerFocus` is VS Code's key for the explorer
         // having the keyboard, and `listFocus` is for any list having it. The
         // lists here are the explorer and the source-control view, so the two
@@ -1492,6 +1683,10 @@ impl Session {
     /// `now_ms` is a monotonic timestamp used for undo grouping. The frontend
     /// owns the clock so that this path stays testable.
     pub fn handle_chord(&mut self, chord: Chord, now_ms: u64) -> Outcome {
+        if let Some(outcome) = self.terminal_key(&chord, now_ms) {
+            self.refresh_context();
+            return outcome;
+        }
         let resolution = self
             .keymap
             .resolve(&mut self.view.chord, chord, &self.context);
@@ -1606,6 +1801,17 @@ impl Session {
             // wrap width.
             "workbench.action.toggleSidebarVisibility" => self.toggle_side_bar(),
             "workbench.action.togglePanel" => self.toggle_panel(),
+            "workbench.action.terminal.toggleTerminal" => self.toggle_terminal(),
+            "workbench.action.terminal.new" => self.new_terminal(),
+            "workbench.action.terminal.focusNext" => self.cycle_terminal(Direction::Next),
+            "workbench.action.terminal.focusPrevious" => self.cycle_terminal(Direction::Prev),
+            "workbench.action.terminal.kill" => self.kill_terminal(),
+            "workbench.action.terminal.paste" => self.paste_into_terminal(),
+            "workbench.action.terminal.copySelection" => self.copy_terminal_selection(),
+            "workbench.action.terminal.scrollUpPage" => self.scroll_terminal_page(true),
+            "workbench.action.terminal.scrollDownPage" => self.scroll_terminal_page(false),
+            "workbench.action.terminal.scrollToTop" => self.scroll_terminal_to(true),
+            "workbench.action.terminal.scrollToBottom" => self.scroll_terminal_to(false),
             "workbench.action.closeSidebar" => self.show_side_bar(false),
             "workbench.action.closePanel" => self.show_panel(false),
             "workbench.files.action.focusFilesExplorer" | "workbench.view.explorer" => {
@@ -1652,6 +1858,9 @@ impl Session {
             "deleteFile" => self.open_tree_prompt(PromptKind::ConfirmDelete),
             "workbench.action.focusSideBar" => self.focus_region(Focus::SideBar),
             "workbench.action.focusPanel" => self.focus_region(Focus::Panel),
+            "workbench.actions.view.problems" => self.toggle_problems(),
+            "workbench.action.keepEditor" => self.keep_editor(),
+            "filesExplorer.openFilePreserveFocus" => self.open_from_tree(false),
             // VS Code's way back to the text from anywhere in the chrome.
             "workbench.action.focusActiveEditorGroup" => self.focus_region(Focus::Editor),
             // Needs the view as well as the document, because wrapping depends on
@@ -1772,6 +1981,7 @@ impl Session {
                 Outcome::Handled
             }
             "workbench.action.editor.changeLanguageMode" => self.offer_languages(),
+            "workbench.action.editor.changeEncoding" => self.offer_encoding_actions(),
             // Checked before `commands::execute` returns `Outcome::Save`. A
             // document with no path cannot be written, so `ctrl+s` opens Save As,
             // as in VS Code. Otherwise an untitled tab could not be saved, and so
@@ -2027,6 +2237,86 @@ impl Session {
         self.prompt = Some(Prompt::list(PromptKind::Languages, entries));
         self.refresh_context();
         Outcome::Handled
+    }
+
+    /// `workbench.action.editor.changeEncoding`: asks whether to read the
+    /// file again or write it, as VS Code does, before asking for the
+    /// encoding.
+    fn offer_encoding_actions(&mut self) -> Outcome {
+        if self.utf8_only {
+            return Outcome::Message(
+                "this session reads and writes files as UTF-8; the encoding cannot be changed"
+                    .to_owned(),
+            );
+        }
+        let current = self.document.encoding.label();
+        let entries = vec![
+            crate::commands::PaletteEntry::new(REOPEN_WITH_ENCODING, "Reopen with Encoding")
+                .with_detail(current),
+            crate::commands::PaletteEntry::new(SAVE_WITH_ENCODING, "Save with Encoding")
+                .with_detail(current),
+        ];
+        self.prompt = Some(Prompt::list(PromptKind::EncodingAction, entries));
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// Makes files readable and writable only as UTF-8, so `Change File
+    /// Encoding` is refused before anything is chosen: set by a frontend
+    /// whose files travel as text, as a remote session's do.
+    pub fn set_utf8_only(&mut self, utf8_only: bool) {
+        self.utf8_only = utf8_only;
+    }
+
+    /// Lists every encoding for `kind`, with the document's current one
+    /// selected so `enter` alone changes nothing.
+    fn offer_encodings(&mut self, kind: PromptKind) -> Outcome {
+        let current = self.document.encoding;
+        let entries = deco_encoding::Encoding::ALL
+            .iter()
+            .map(|encoding| {
+                let entry =
+                    crate::commands::PaletteEntry::new(encoding.setting(), encoding.label());
+                if *encoding == current {
+                    entry.with_detail("current")
+                } else {
+                    entry.with_detail(encoding.setting())
+                }
+            })
+            .collect();
+        let mut prompt = Prompt::list(kind, entries);
+        prompt.select_id(current.setting());
+        self.prompt = Some(prompt);
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// Reads the file again in `encoding`, which needs a clean document with
+    /// a path: reopening replaces the text, and unsaved edits would be lost.
+    fn reopen_with_encoding(&mut self, encoding: deco_encoding::Encoding) -> Outcome {
+        if self.document.path.is_none() {
+            return Outcome::Message(
+                "this document has no file to reopen; Save with Encoding sets its encoding"
+                    .to_owned(),
+            );
+        }
+        if self.document.dirty {
+            return Outcome::Message(format!(
+                "{} has unsaved changes; save or revert it before reopening it in another encoding",
+                self.document.title()
+            ));
+        }
+        Outcome::ReopenWithEncoding(encoding)
+    }
+
+    /// Writes the document in `encoding`. An untitled document has nowhere
+    /// to be written yet, so it takes the encoding and asks for a path.
+    fn save_with_encoding(&mut self, encoding: deco_encoding::Encoding) -> Outcome {
+        if self.document.path.is_none() {
+            self.document.encoding = encoding;
+            return self.offer_save_as();
+        }
+        Outcome::SaveWithEncoding(encoding)
     }
 
     /// Opens the save-as prompt, seeded with this document's own path.
@@ -2465,6 +2755,23 @@ impl Session {
                 }
                 None => Outcome::Message(format!("no option matches `{}`", prompt.text())),
             },
+            PromptKind::EncodingAction => match prompt.selected().map(|entry| entry.id.as_str()) {
+                Some(REOPEN_WITH_ENCODING) => self.offer_encodings(PromptKind::ReopenWithEncoding),
+                Some(SAVE_WITH_ENCODING) => self.offer_encodings(PromptKind::SaveWithEncoding),
+                _ => Outcome::Message(format!("no action matches `{}`", prompt.text())),
+            },
+            PromptKind::ReopenWithEncoding | PromptKind::SaveWithEncoding => {
+                match prompt
+                    .selected()
+                    .and_then(|entry| deco_encoding::Encoding::from_setting(&entry.id))
+                {
+                    Some(encoding) if prompt.kind() == PromptKind::ReopenWithEncoding => {
+                        self.reopen_with_encoding(encoding)
+                    }
+                    Some(encoding) => self.save_with_encoding(encoding),
+                    None => Outcome::Message(format!("no encoding matches `{}`", prompt.text())),
+                }
+            }
             PromptKind::Languages => match prompt.selected() {
                 Some(entry) if entry.id == AUTO_LANGUAGE => self.set_language(None),
                 Some(entry) => {
@@ -3558,6 +3865,30 @@ impl Session {
         contents_of(&self.document)
     }
 
+    /// The encoding the tab holding `path` is written in, if one does.
+    pub fn encoding_of(&self, path: &Path) -> Option<deco_encoding::Encoding> {
+        let wanted = normalise(path);
+        self.documents()
+            .find(|document| document.path.as_deref().map(normalise) == Some(wanted.clone()))
+            .map(|document| document.encoding)
+    }
+
+    /// Records the encoding the frontend read `path` in, so the tab is
+    /// written back the same way.
+    pub fn set_encoding_of(&mut self, path: &Path, encoding: deco_encoding::Encoding) {
+        let wanted = normalise(path);
+        let matches =
+            |document: &Document| document.path.as_deref().map(normalise) == Some(wanted.clone());
+        if matches(&self.document) {
+            self.document.encoding = encoding;
+        }
+        for tab in self.left.iter_mut().chain(self.right.iter_mut()) {
+            if matches(&tab.document) {
+                tab.document.encoding = encoding;
+            }
+        }
+    }
+
     /// Writes every unsaved document, using `write` for the bytes.
     ///
     /// The loop and its reporting are here so both frontends behave identically,
@@ -3574,7 +3905,7 @@ impl Session {
     /// and deco does not choose one for the user.
     pub fn save_all(
         &mut self,
-        mut write: impl FnMut(&Path, &str) -> Result<(), String>,
+        mut write: impl FnMut(&Path, &str, deco_encoding::Encoding) -> Result<(), String>,
     ) -> Outcome {
         let pending = self.unsaved();
         let untitled = self.unsaved_untitled();
@@ -3585,7 +3916,8 @@ impl Session {
         let mut written = 0usize;
         let mut failures = Vec::new();
         for (path, contents) in pending {
-            match write(&path, &contents) {
+            let encoding = self.encoding_of(&path).unwrap_or_default();
+            match write(&path, &contents, encoding) {
                 Ok(()) => {
                     self.mark_saved_at(&path);
                     written += 1;
@@ -3827,8 +4159,14 @@ impl Session {
     /// which determines where wrapped lines break. Computing this here rather than
     /// in the frontend keeps the wrap width and the drawn width consistent.
     pub fn resize(&mut self, width: usize, height: usize) {
+        let changed = self.screen != (width, height);
         self.lay_out(width, height);
-        // After a size change the caret may be outside the window.
+        // After a size change the caret may be outside the window. Only
+        // then: a frontend calls this before every frame, and revealing the
+        // caret each time would undo scrolling with the wheel.
+        if !changed {
+            return;
+        }
         self.view
             .reveal_cursor(&self.document.buffer, &self.document.settings);
         if let Some(mut other) = self.split_view.take() {
@@ -3862,6 +4200,650 @@ impl Session {
             self.focus = Focus::Editor;
         }
         self.report_region("Panel", showing, self.regions().panel.is_some())
+    }
+
+    // ---- the terminal ----------------------------------------------------
+
+    /// The terminal the panel shows, if one has been started.
+    pub fn terminal(&self) -> Option<&crate::terminal::TerminalPanel> {
+        self.terminals.get(self.active_terminal)
+    }
+
+    /// Every terminal, in the order they were created.
+    pub fn terminals(&self) -> &[crate::terminal::TerminalPanel] {
+        &self.terminals
+    }
+
+    /// Where the shown terminal is in [`Session::terminals`].
+    pub fn active_terminal(&self) -> usize {
+        self.active_terminal
+    }
+
+    fn terminal_mut(&mut self, id: u32) -> Option<&mut crate::terminal::TerminalPanel> {
+        self.terminals
+            .iter_mut()
+            .find(|terminal| terminal.id() == id)
+    }
+
+    /// The size the terminal's screen should have: the panel below its title
+    /// row, or `None` while the panel is hidden or has no room.
+    pub fn terminal_area(&self) -> Option<(usize, usize)> {
+        let panel = self.regions().panel?;
+        (panel.height > 1 && panel.width > 0).then(|| (panel.width, panel.height - 1))
+    }
+
+    /// `` ctrl+` ``: shows the terminal and gives it the keyboard, or hides it
+    /// when it already has the keyboard, as in VS Code.
+    ///
+    /// The first use asks the frontend to start a shell. A shown terminal
+    /// whose shell has exited is closed first, so the next use after an exit
+    /// starts a new shell when no other terminal is left.
+    fn toggle_terminal(&mut self) -> Outcome {
+        if self
+            .terminal()
+            .is_some_and(|terminal| terminal.exited().is_some())
+        {
+            self.close_active_terminal();
+        }
+        if self.terminal().is_some() {
+            if self.focus == Focus::Panel && self.panel_view == PanelView::Terminal {
+                return self.show_panel(false);
+            }
+            self.panel_view = PanelView::Terminal;
+            return self.focus_region(Focus::Panel);
+        }
+        self.new_terminal()
+    }
+
+    /// `` ctrl+shift+` ``: starts another shell in a terminal of its own, and
+    /// shows it.
+    fn new_terminal(&mut self) -> Outcome {
+        self.panel_view = PanelView::Terminal;
+        self.panel = true;
+        let (width, height) = self.screen;
+        self.resize(width, height);
+        let Some((cols, rows)) = self.terminal_area() else {
+            return Outcome::Message("no room for the terminal in this window".to_owned());
+        };
+        self.focus = Focus::Panel;
+        self.refresh_context();
+        let id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        Outcome::StartTerminal {
+            id,
+            cols: cols.min(usize::from(u16::MAX)) as u16,
+            rows: rows.min(usize::from(u16::MAX)) as u16,
+        }
+    }
+
+    /// `ctrl+pagedown` and `ctrl+pageup` in the terminal: shows the next or
+    /// previous terminal, wrapping, as VS Code's terminal tabs do.
+    fn cycle_terminal(&mut self, direction: Direction) -> Outcome {
+        let count = self.terminals.len();
+        if count == 0 {
+            return Outcome::Message("there is no terminal to switch to".to_owned());
+        }
+        self.active_terminal = match direction {
+            Direction::Next => (self.active_terminal + 1) % count,
+            Direction::Prev => (self.active_terminal + count - 1) % count,
+        };
+        self.panel_view = PanelView::Terminal;
+        self.panel = true;
+        let outcome = self.focus_region(Focus::Panel);
+        if count == 1 {
+            return Outcome::Message("this is the only terminal".to_owned());
+        }
+        outcome
+    }
+
+    /// The frontend started terminal `id`'s shell. Its screen is created at
+    /// the size the shell was started with, after the shown terminal, and
+    /// becomes the shown one.
+    pub fn terminal_started(&mut self, id: u32, cols: u16, rows: u16) {
+        let scrollback = self
+            .settings
+            .get_u64("terminal.integrated.scrollback", None)
+            .map_or(crate::terminal::DEFAULT_SCROLLBACK, |lines| lines as usize);
+        let at = if self.terminals.is_empty() {
+            0
+        } else {
+            self.active_terminal + 1
+        };
+        self.terminals.insert(
+            at,
+            crate::terminal::TerminalPanel::new(
+                id,
+                usize::from(cols),
+                usize::from(rows),
+                scrollback,
+            ),
+        );
+        self.active_terminal = at;
+        self.refresh_context();
+    }
+
+    /// The frontend could not start the shell of terminal `id`.
+    pub fn terminal_failed(&mut self, id: u32, reason: &str) {
+        let _ = id;
+        self.status = Some(format!("could not start the terminal: {reason}"));
+        if self.terminals.is_empty() && self.focus == Focus::Panel {
+            self.focus = Focus::Editor;
+        }
+        self.refresh_context();
+    }
+
+    /// What terminal `id`'s shell wrote.
+    pub fn terminal_output(&mut self, id: u32, bytes: &[u8]) {
+        if let Some(terminal) = self.terminal_mut(id) {
+            terminal.feed(bytes);
+            self.refresh_context();
+        }
+    }
+
+    /// Terminal `id`'s shell exited. The screen stays until a key is pressed
+    /// in it.
+    pub fn terminal_exited(&mut self, id: u32, code: Option<i32>) {
+        let count = self.terminals.len();
+        let Some(at) = self
+            .terminals
+            .iter()
+            .position(|terminal| terminal.id() == id)
+        else {
+            return;
+        };
+        self.terminals[at].exit(code);
+        // Which one, when there is more than one to tell apart.
+        let which = if count > 1 {
+            format!("Terminal {} of {count}: the", at + 1)
+        } else {
+            "The".to_owned()
+        };
+        self.status = Some(match code {
+            Some(code) => format!(
+                "{which} terminal process exited with code {code}. Press any key in it to close it"
+            ),
+            None => format!("{which} terminal process exited. Press any key in it to close it"),
+        });
+    }
+
+    /// Takes the keys and replies waiting to be written to terminal `id`'s
+    /// shell.
+    pub fn take_terminal_input(&mut self, id: u32) -> Vec<u8> {
+        self.terminal_mut(id)
+            .map(crate::terminal::TerminalPanel::take_input)
+            .unwrap_or_default()
+    }
+
+    /// Resizes every terminal's screen to the panel, which they share.
+    /// Returns each one whose size changed, with its new size, for the
+    /// frontend to pass on to its shell.
+    pub fn fit_terminal(&mut self) -> Vec<(u32, u16, u16)> {
+        let Some((cols, rows)) = self.terminal_area() else {
+            return Vec::new();
+        };
+        let (cols, rows) = (
+            cols.min(usize::from(u16::MAX)),
+            rows.min(usize::from(u16::MAX)),
+        );
+        self.terminals
+            .iter_mut()
+            .filter_map(|terminal| {
+                terminal
+                    .resize(cols, rows)
+                    .then_some((terminal.id(), cols as u16, rows as u16))
+            })
+            .collect()
+    }
+
+    /// Drops the shown terminal's screen and shows a neighbour, if any is
+    /// left. Returns the dropped terminal's number.
+    fn close_active_terminal(&mut self) -> Option<u32> {
+        if self.active_terminal >= self.terminals.len() {
+            return None;
+        }
+        let closed = self.terminals.remove(self.active_terminal);
+        self.active_terminal = self
+            .active_terminal
+            .min(self.terminals.len().saturating_sub(1));
+        self.refresh_context();
+        Some(closed.id())
+    }
+
+    /// Sends a key to the shown terminal when it has the keyboard.
+    ///
+    /// Returns `None` when the key is the editor's: the terminal does not
+    /// have the keyboard, a prompt is open over it, or the key is bound to
+    /// one of [`crate::terminal::SKIP_SHELL`].
+    fn terminal_key(&mut self, chord: &Chord, now_ms: u64) -> Option<Outcome> {
+        if self.focus != Focus::Panel
+            || self.panel_view != PanelView::Terminal
+            || self.prompt.is_some()
+        {
+            return None;
+        }
+        let terminal = self.terminal()?;
+        if terminal.exited().is_some() {
+            // Any key closes an exited terminal, as in VS Code. The panel
+            // stays on the next one, if there is one.
+            self.close_active_terminal();
+            if self.terminals.is_empty() {
+                return Some(self.show_panel(false));
+            }
+            return Some(Outcome::Handled);
+        }
+        let resolution = self
+            .keymap
+            .resolve(&mut self.view.chord, *chord, &self.context);
+        match resolution {
+            Resolution::Match { command, args }
+                if crate::terminal::SKIP_SHELL.contains(&command.as_str()) =>
+            {
+                return Some(self.dispatch(&command, args.as_ref(), now_ms));
+            }
+            // A chord prefix such as `ctrl+k` is the shell's in the terminal.
+            Resolution::Pending { .. } => self.view.chord.reset(),
+            _ => {}
+        }
+        let at = self.active_terminal;
+        let terminal = self.terminals.get_mut(at)?;
+        let modes = terminal.screen().modes();
+        if let Some(bytes) = deco_term::input::encode(chord, modes) {
+            terminal.send(&bytes);
+        }
+        Some(Outcome::TerminalInput)
+    }
+
+    // ---- the mouse -------------------------------------------------------
+    //
+    // A frontend finds what is under the pointer from the frame it drew, and
+    // calls one of these with positions in that region's own terms. The core
+    // then acts as the keyboard would.
+
+    /// A press on the text of group `group`, at screen row `row` of the group
+    /// and column `col` counted from the group's left edge, gutter included.
+    ///
+    /// Gives the group the keyboard, closes an open prompt, and places the
+    /// caret, or selects the word or line under the press for a double or
+    /// triple click. With shift, the selection is extended to the press.
+    pub fn click_text(&mut self, group: usize, row: usize, col: usize, click: Click) -> Outcome {
+        self.prompt = None;
+        if group >= self.group_count() {
+            return Outcome::Handled;
+        }
+        self.focus = Focus::Editor;
+        if self.comparison.is_some() {
+            // A diff is read-only and its views are aligned; the press only
+            // chooses which side has the keyboard.
+            return self.focus_group(group);
+        }
+        self.focus_group(group);
+        let at = self.position_under(row, col);
+        let unit = self.unit_at(at, click.count);
+        let selection = if click.extend {
+            let anchor = self.view.selections.primary().anchor;
+            deco_core::Selection::new(anchor, at)
+        } else {
+            deco_core::Selection::new(unit.start, unit.end)
+        };
+        self.view.selections = deco_core::SelectionSet::single(selection);
+        self.text_drag = Some(TextDrag {
+            anchor: if click.extend {
+                deco_core::Range::empty(selection.anchor)
+            } else {
+                unit
+            },
+            count: click.count.clamp(1, 3),
+        });
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// The pointer moved with the button held, after [`Session::click_text`],
+    /// to `row` and `col` of the same group. A row above or below the group
+    /// scrolls it one row that way, so a drag past an edge keeps selecting.
+    pub fn drag_text(&mut self, row: isize, col: usize) -> Outcome {
+        let Some(drag) = self.text_drag else {
+            return Outcome::Handled;
+        };
+        let height = self.view.height.max(1);
+        let row = if row < 0 {
+            self.view
+                .scroll_by(&self.document.buffer, &self.document.settings, -1);
+            0
+        } else if row as usize >= height {
+            self.view
+                .scroll_by(&self.document.buffer, &self.document.settings, 1);
+            height - 1
+        } else {
+            row as usize
+        };
+        let at = self.position_under(row, col);
+        let unit = self.unit_at(at, drag.count);
+        // Whole units on the side the pointer is on, with the pressed unit
+        // always included.
+        let selection = if unit.start < drag.anchor.start {
+            deco_core::Selection::new(drag.anchor.end, unit.start)
+        } else {
+            deco_core::Selection::new(drag.anchor.start, unit.end.max(drag.anchor.end))
+        };
+        self.view.selections = deco_core::SelectionSet::single(selection);
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// The button came up: a drag in the text ends.
+    pub fn release_mouse(&mut self) {
+        self.text_drag = None;
+    }
+
+    /// The wheel over group `group`: scrolls it by `rows` screen rows, down
+    /// for a positive count, without moving its caret.
+    pub fn scroll_text(&mut self, group: usize, rows: isize) -> Outcome {
+        if let Some(comparison) = self.comparison.as_mut() {
+            // The two sides are aligned row for row, so they scroll together.
+            for side in [&mut comparison.left, &mut comparison.right] {
+                side.view
+                    .scroll_by(&side.document.buffer, &side.document.settings, rows);
+            }
+            return Outcome::Handled;
+        }
+        let focused = usize::from(self.split_focused);
+        let view = if group == focused {
+            Some(&mut self.view)
+        } else {
+            self.split_view.as_mut()
+        };
+        if let Some(view) = view {
+            view.scroll_by(&self.document.buffer, &self.document.settings, rows);
+        }
+        Outcome::Handled
+    }
+
+    /// A press on tab `index` of the tab bar: shows that document, with the
+    /// keyboard in the text.
+    pub fn click_tab(&mut self, index: usize) -> Outcome {
+        if self.comparison.is_some() || index >= self.tab_count() {
+            return Outcome::Handled;
+        }
+        self.prompt = None;
+        self.switch_to(index);
+        self.focus = Focus::Editor;
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// A press on row `line` of the side bar's list, counted from its first
+    /// row under the heading, with the list scrolled as it is drawn.
+    ///
+    /// In the tree, a press selects the row and opens a file as a preview or
+    /// toggles a folder, keeping the keyboard in the tree; a double click
+    /// opens the file and moves the keyboard to it. In the source-control
+    /// view, a press selects and a double click opens the diff.
+    pub fn click_side_bar(&mut self, line: usize, click: Click) -> Outcome {
+        self.prompt = None;
+        let focused = self.focus_region(Focus::SideBar);
+        if focused != Outcome::Handled {
+            return focused;
+        }
+        if self.side_bar_view == SideBarView::SourceControl {
+            let Some(index) = self
+                .source_control
+                .row_at_line(self.source_control.scroll() + line)
+            else {
+                return Outcome::Handled;
+            };
+            self.source_control.select(index);
+            if click.count >= 2 {
+                return self.source_control_key("list.select");
+            }
+            self.refresh_context();
+            return Outcome::Handled;
+        }
+        let Some(explorer) = self.explorer.as_mut() else {
+            return Outcome::Handled;
+        };
+        let index = explorer.scroll() + line;
+        if index >= explorer.len() {
+            return Outcome::Handled;
+        }
+        explorer.select(index);
+        let is_dir = explorer.selection().is_some_and(|row| row.is_dir);
+        if is_dir {
+            if click.count == 1 {
+                explorer.toggle();
+            }
+            self.refresh_context();
+            return Outcome::Handled;
+        }
+        self.open_from_tree(click.count >= 2)
+    }
+
+    /// The wheel over the side bar's tree: scrolls it without moving the
+    /// selection.
+    pub fn scroll_side_bar(&mut self, rows: isize) -> Outcome {
+        let height = self.side_bar_rows();
+        if let Some(explorer) = self.explorer.as_mut() {
+            explorer.scroll_by(rows, height);
+        }
+        Outcome::Handled
+    }
+
+    /// A press on problem `index` of the problems view, counting every
+    /// problem: selects it and opens the file at it, as `enter` does.
+    pub fn click_problem(&mut self, index: usize) -> Outcome {
+        self.prompt = None;
+        self.markers.select(index);
+        self.panel_view = PanelView::Problems;
+        self.problems_key("list.select")
+    }
+
+    /// A press in the panel outside a list: gives the panel the keyboard.
+    pub fn click_panel(&mut self) -> Outcome {
+        self.prompt = None;
+        self.focus_region(Focus::Panel)
+    }
+
+    /// A press on row `row` of an open prompt's list, counted from the first
+    /// row drawn: chooses that entry, as `enter` on it does.
+    pub fn click_prompt(&mut self, row: usize, now_ms: u64) -> Outcome {
+        let Some(prompt) = self.prompt.as_mut() else {
+            return Outcome::Handled;
+        };
+        if !prompt.select_row(row) {
+            return Outcome::Handled;
+        }
+        self.accept_prompt(now_ms)
+    }
+
+    /// A press in the shown terminal at `row` and `col` of its screen, when
+    /// its program did not ask for the mouse: gives it the keyboard and starts
+    /// a selection there.
+    pub fn press_terminal(&mut self, row: usize, col: usize) -> Outcome {
+        self.prompt = None;
+        self.panel_view = PanelView::Terminal;
+        let outcome = self.focus_region(Focus::Panel);
+        let at = self.active_terminal;
+        if let Some(terminal) = self.terminals.get_mut(at) {
+            terminal.select_from(row, col);
+        }
+        self.refresh_context();
+        outcome
+    }
+
+    /// The pointer moved with the button held in the shown terminal.
+    pub fn drag_terminal(&mut self, row: usize, col: usize) -> Outcome {
+        let at = self.active_terminal;
+        if let Some(terminal) = self.terminals.get_mut(at) {
+            terminal.select_to(row, col);
+        }
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// Bytes for the shown terminal's program that a key did not produce,
+    /// such as a mouse report the frontend encoded. Gives the terminal the
+    /// keyboard.
+    pub fn send_to_terminal(&mut self, bytes: &[u8]) -> Outcome {
+        self.panel_view = PanelView::Terminal;
+        if self.focus != Focus::Panel {
+            self.focus_region(Focus::Panel);
+        }
+        let at = self.active_terminal;
+        match self.terminals.get_mut(at) {
+            Some(terminal) if terminal.exited().is_none() => {
+                terminal.send(bytes);
+                Outcome::TerminalInput
+            }
+            _ => Outcome::Handled,
+        }
+    }
+
+    /// The wheel over the shown terminal, when its program did not ask for
+    /// the mouse: scrolls its history.
+    pub fn scroll_terminal(&mut self, rows: isize) -> Outcome {
+        let at = self.active_terminal;
+        if let Some(terminal) = self.terminals.get_mut(at) {
+            terminal.scroll(-rows);
+        }
+        Outcome::Handled
+    }
+
+    /// `ctrl+shift+c` in the terminal: copies the selected text.
+    fn copy_terminal_selection(&mut self) -> Outcome {
+        let Some(text) = self
+            .terminal()
+            .and_then(crate::terminal::TerminalPanel::selected_text)
+        else {
+            return Outcome::Message("nothing is selected in the terminal".to_owned());
+        };
+        self.clipboard.write(&text);
+        let at = self.active_terminal;
+        if let Some(terminal) = self.terminals.get_mut(at) {
+            terminal.clear_selection();
+        }
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// The position of the focused group's text at screen row `row` and
+    /// column `col` from the group's left edge.
+    fn position_under(&self, row: usize, col: usize) -> deco_core::Position {
+        let gutter = crate::layout::gutter_width(&self.document);
+        self.view.position_at(
+            &self.document.buffer,
+            &self.document.settings,
+            row,
+            col.saturating_sub(gutter),
+        )
+    }
+
+    /// What `count` presses at `at` select: the caret, the word, or the line
+    /// with its line break.
+    fn unit_at(&self, at: deco_core::Position, count: u8) -> deco_core::Range {
+        let buffer = &self.document.buffer;
+        match count {
+            0 | 1 => deco_core::Range::empty(at),
+            2 => {
+                let word = deco_core::movement::word_range_at(
+                    buffer,
+                    at,
+                    &self.document.settings.word_separators,
+                );
+                if word.is_empty() {
+                    deco_core::Range::empty(at)
+                } else {
+                    word
+                }
+            }
+            _ => {
+                let start = deco_core::Position::new(at.line, 0);
+                let end = if (at.line as usize) + 1 < buffer.line_count() {
+                    deco_core::Position::new(at.line + 1, 0)
+                } else {
+                    buffer.end_position()
+                };
+                deco_core::Range::new(start, end)
+            }
+        }
+    }
+
+    /// `ctrl+shift+m`: shows the problems view and gives it the keyboard, or
+    /// hides the panel when the view already has it, as in VS Code.
+    fn toggle_problems(&mut self) -> Outcome {
+        if self.focus == Focus::Panel && self.panel_view == PanelView::Problems {
+            return self.show_panel(false);
+        }
+        self.panel_view = PanelView::Problems;
+        self.focus_region(Focus::Panel)
+    }
+
+    /// A `list.*` key in the problems view. `list.select` opens the file at
+    /// the problem and returns the keyboard to the text.
+    fn problems_key(&mut self, command: &str) -> Outcome {
+        match command {
+            "list.focusDown" => self.markers.select_next(),
+            "list.focusUp" => self.markers.select_previous(),
+            "list.focusFirst" => self.markers.select_first(),
+            "list.focusLast" => self.markers.select_last(),
+            "list.select" => {
+                let Some(row) = self.markers.selection() else {
+                    return Outcome::Handled;
+                };
+                let path = row.path.to_path_buf();
+                let at = row.diagnostic.range.start;
+                self.focus = Focus::Editor;
+                self.refresh_context();
+                return Outcome::OpenFile { path, at: Some(at) };
+            }
+            _ => {}
+        }
+        Outcome::Handled
+    }
+
+    /// Stops the shown terminal's shell and shows the next one, or hides the
+    /// panel when it was the last.
+    fn kill_terminal(&mut self) -> Outcome {
+        let Some(id) = self.close_active_terminal() else {
+            return Outcome::Message("there is no terminal to kill".to_owned());
+        };
+        if self.terminals.is_empty() {
+            self.show_panel(false);
+        }
+        Outcome::KillTerminal(id)
+    }
+
+    /// Pastes the clipboard into the shown terminal, bracketed when the
+    /// program asked for that.
+    fn paste_into_terminal(&mut self) -> Outcome {
+        let text = self.clipboard.read();
+        let at = self.active_terminal;
+        let Some(terminal) = self
+            .terminals
+            .get_mut(at)
+            .filter(|terminal| terminal.exited().is_none())
+        else {
+            return Outcome::Message("there is no terminal to paste into".to_owned());
+        };
+        let bytes = deco_term::input::paste(&text, terminal.screen().modes());
+        terminal.send(&bytes);
+        Outcome::TerminalInput
+    }
+
+    fn scroll_terminal_page(&mut self, up: bool) -> Outcome {
+        let at = self.active_terminal;
+        if let Some(terminal) = self.terminals.get_mut(at) {
+            let page = terminal.screen().rows().max(2) as isize - 1;
+            terminal.scroll(if up { page } else { -page });
+        }
+        Outcome::Handled
+    }
+
+    fn scroll_terminal_to(&mut self, top: bool) -> Outcome {
+        let at = self.active_terminal;
+        if let Some(terminal) = self.terminals.get_mut(at) {
+            terminal.scroll_to(top);
+        }
+        Outcome::Handled
     }
 
     /// Re-divides the window and reports the result when needed.
@@ -5173,6 +6155,63 @@ impl Session {
         self.refresh_context();
     }
 
+    /// The directories a frontend should read again to pick up changes other
+    /// programs made, or none while the tree is not on screen.
+    ///
+    /// Only what is shown, so the cost of a refresh is bounded by the window
+    /// rather than the workspace. A hidden tree is brought up to date by the
+    /// first refresh after it is shown again.
+    pub fn directories_to_refresh(&self) -> Vec<PathBuf> {
+        let showing =
+            self.regions().side_bar.is_some() && self.side_bar_view == SideBarView::Explorer;
+        match &self.explorer {
+            Some(explorer) if showing => explorer.shown_directories(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// A newer listing of a directory the tree has already read. Returns
+    /// whether the tree changed, and so whether to redraw.
+    pub fn refresh_directory(
+        &mut self,
+        dir: &std::path::Path,
+        entries: Vec<crate::explorer::Entry>,
+    ) -> bool {
+        let changed = self
+            .explorer
+            .as_mut()
+            .is_some_and(|explorer| explorer.refresh(dir, entries));
+        if changed {
+            self.refresh_context();
+        }
+        changed
+    }
+
+    /// Opens the tree's selected file, as a preview when
+    /// `workbench.editor.enablePreview` allows, and moves the keyboard to the
+    /// text if `focus_text`. `space` keeps it in the tree, so files can be
+    /// looked at one after another with the arrow keys and `space`, each
+    /// replacing the last.
+    fn open_from_tree(&mut self, focus_text: bool) -> Outcome {
+        let Some(row) = self.explorer.as_ref().and_then(crate::Explorer::selection) else {
+            return Outcome::Handled;
+        };
+        if row.is_dir {
+            return Outcome::Handled;
+        }
+        if self.previews_enabled() {
+            self.preview_pending = Some(row.path.clone());
+        }
+        if focus_text {
+            self.focus = Focus::Editor;
+        }
+        self.refresh_context();
+        Outcome::OpenFile {
+            path: row.path,
+            at: None,
+        }
+    }
+
     /// `revealInExplorer`: opens the tree onto the file being edited.
     ///
     /// An untitled document has no path to reveal, so a message is shown instead
@@ -5201,6 +6240,9 @@ impl Session {
     /// is allowed. Such a key must not move a hidden selection while the user
     /// types in the editor.
     fn explorer_key(&mut self, command: &str) -> Outcome {
+        if self.focus == Focus::Panel && self.panel_view == PanelView::Problems {
+            return self.problems_key(command);
+        }
         if self.focus != Focus::SideBar {
             return Outcome::Handled;
         }
@@ -5231,12 +6273,7 @@ impl Session {
                 } else {
                     // Focus moves to the editor with the opened file, so the
                     // user can type in it without another keystroke.
-                    self.focus = Focus::Editor;
-                    self.refresh_context();
-                    return Outcome::OpenFile {
-                        path: row.path,
-                        at: None,
-                    };
+                    return self.open_from_tree(true);
                 }
             }
             _ => {}
@@ -9155,6 +10192,123 @@ mod tests {
         assert!(s.prompt.is_none(), "the picker closes");
     }
 
+    /// Runs `Change File Encoding`, picks `action`, then types `encoding`.
+    fn choose_encoding(s: &mut Session, action: &str, encoding: &str) -> Outcome {
+        s.run("workbench.action.editor.changeEncoding", None, 0);
+        for key in action.chars() {
+            press(s, &key.to_string());
+        }
+        press(s, "enter");
+        for key in encoding.chars() {
+            press(s, &key.to_string());
+        }
+        press(s, "enter")
+    }
+
+    #[test]
+    fn the_encoding_list_opens_on_the_document_s_encoding() {
+        let mut s = searchable("x\n");
+        s.document.encoding = deco_encoding::Encoding::ShiftJis;
+        s.run("workbench.action.editor.changeEncoding", None, 0);
+        let prompt = s.prompt.as_ref().expect("the action list opens");
+        assert_eq!(prompt.kind(), PromptKind::EncodingAction);
+        assert_eq!(
+            prompt.selected().map(|entry| entry.title.as_str()),
+            Some("Reopen with Encoding"),
+            "VS Code lists reopening first"
+        );
+        press(&mut s, "enter");
+        let prompt = s.prompt.as_ref().expect("the encoding list opens");
+        assert_eq!(prompt.kind(), PromptKind::ReopenWithEncoding);
+        assert_eq!(prompt.matches(), deco_encoding::Encoding::ALL.len());
+        assert_eq!(
+            prompt.selected().map(|entry| entry.id.as_str()),
+            Some("shiftjis"),
+            "enter alone keeps the current encoding"
+        );
+    }
+
+    #[test]
+    fn reopening_a_clean_file_asks_the_frontend_to_read_it() {
+        let mut s = searchable("x\n");
+        assert_eq!(
+            choose_encoding(&mut s, "reopen", "euc"),
+            Outcome::ReopenWithEncoding(deco_encoding::Encoding::EucJp)
+        );
+        assert!(s.prompt.is_none());
+    }
+
+    #[test]
+    fn reopening_keeps_unsaved_edits_by_refusing() {
+        let mut s = searchable("x\n");
+        press(&mut s, "y");
+        let outcome = choose_encoding(&mut s, "reopen", "euc");
+        assert!(
+            matches!(&outcome, Outcome::Message(text) if text.contains("unsaved changes")),
+            "{outcome:?}"
+        );
+        assert_eq!(s.document.buffer.text(), "yx\n");
+    }
+
+    #[test]
+    fn saving_with_an_encoding_leaves_the_switch_to_the_frontend() {
+        let mut s = searchable("x\n");
+        assert_eq!(
+            choose_encoding(&mut s, "save", "1252"),
+            Outcome::SaveWithEncoding(deco_encoding::Encoding::Windows1252)
+        );
+        assert_eq!(
+            s.document.encoding,
+            deco_encoding::Encoding::Utf8,
+            "only a successful write changes it"
+        );
+    }
+
+    #[test]
+    fn an_untitled_document_takes_the_encoding_and_asks_for_a_path() {
+        let mut s = Session::new(
+            deco_config::Settings::with_defaults(),
+            None,
+            Platform::Linux,
+        );
+        s.resize(80, 10);
+        assert_eq!(choose_encoding(&mut s, "save", "shift"), Outcome::Handled);
+        assert_eq!(s.document.encoding, deco_encoding::Encoding::ShiftJis);
+        assert_eq!(
+            s.prompt.as_ref().map(Prompt::kind),
+            Some(PromptKind::SaveAs)
+        );
+        let mut s = Session::new(
+            deco_config::Settings::with_defaults(),
+            None,
+            Platform::Linux,
+        );
+        let outcome = choose_encoding(&mut s, "reopen", "shift");
+        assert!(
+            matches!(&outcome, Outcome::Message(text) if text.contains("no file")),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn a_utf8_only_session_refuses_before_anything_is_chosen() {
+        // Including an untitled document, whose Save with Encoding would
+        // otherwise set the encoding and go straight to Save As.
+        let mut s = Session::new(
+            deco_config::Settings::with_defaults(),
+            None,
+            Platform::Linux,
+        );
+        s.set_utf8_only(true);
+        let outcome = s.run("workbench.action.editor.changeEncoding", None, 0);
+        assert!(
+            matches!(&outcome, Outcome::Message(text) if text.contains("UTF-8")),
+            "{outcome:?}"
+        );
+        assert!(s.prompt.is_none());
+        assert_eq!(s.document.encoding, deco_encoding::Encoding::Utf8);
+    }
+
     #[test]
     fn changing_the_language_leaves_the_text_alone() {
         // Changing the language must not alter text or create an undo entry.
@@ -9265,7 +10419,7 @@ mod tests {
     fn save_all_writes_every_edited_tab_and_leaves_the_clean_ones_alone() {
         let mut s = three_tabs();
         let mut written = Vec::new();
-        let outcome = s.save_all(|path, contents| {
+        let outcome = s.save_all(|path, contents, _| {
             written.push((path.to_path_buf(), contents.to_owned()));
             Ok(())
         });
@@ -9313,7 +10467,7 @@ mod tests {
     fn a_failed_write_leaves_that_document_dirty() {
         // A tab must not appear saved when its write failed.
         let mut s = three_tabs();
-        let outcome = s.save_all(|path, _| {
+        let outcome = s.save_all(|path, _, _| {
             if path == Path::new("/w/a.txt") {
                 Err("/w/a.txt: permission denied".to_owned())
             } else {
@@ -9337,7 +10491,7 @@ mod tests {
         let mut s = session();
         s.resize(80, 10);
         press(&mut s, "x");
-        let outcome = s.save_all(|_, _| panic!("nothing to write"));
+        let outcome = s.save_all(|_, _, _| panic!("nothing to write"));
         assert_eq!(
             outcome,
             Outcome::Message("Saved 0 files; 1 document has no filename yet".to_owned())
@@ -9351,7 +10505,7 @@ mod tests {
         s.resize(80, 10);
         s.open(PathBuf::from("/w/a.txt"), "a\n");
         assert_eq!(
-            s.save_all(|_, _| panic!("nothing to write")),
+            s.save_all(|_, _, _| panic!("nothing to write")),
             Outcome::Message("Nothing to save".to_owned())
         );
     }
@@ -9382,7 +10536,7 @@ mod tests {
         press(&mut s, "y");
 
         let mut written = std::collections::HashMap::new();
-        s.save_all(|path, contents| {
+        s.save_all(|path, contents, _| {
             written.insert(path.to_path_buf(), contents.to_owned());
             Ok(())
         });
@@ -9472,6 +10626,146 @@ mod tests {
         assert_eq!(s.view.height, s.regions().editor.height);
     }
 
+    // ---- The mouse --------------------------------------------------------
+
+    fn caret(s: &Session) -> (u32, u32) {
+        let at = s.view.cursor();
+        (at.line, at.character)
+    }
+
+    fn selected_text(s: &Session) -> String {
+        let primary = s.view.selections.primary();
+        s.document
+            .buffer
+            .text_in_range(deco_core::Range::new(primary.start(), primary.end()))
+    }
+
+    const DOUBLE: Click = Click {
+        count: 2,
+        extend: false,
+    };
+
+    #[test]
+    fn a_click_puts_the_caret_under_the_pointer_past_the_gutter() {
+        let mut s = searchable("one two\nthree four\n");
+        let gutter = crate::layout::gutter_width(&s.document);
+        s.click_text(0, 1, gutter + 6, Click::SINGLE);
+        assert_eq!(caret(&s), (1, 6));
+        // Past the end of a line: its end. Below the last line: the end.
+        s.click_text(0, 0, gutter + 40, Click::SINGLE);
+        assert_eq!(caret(&s), (0, 7));
+        s.click_text(0, 8, gutter, Click::SINGLE);
+        assert_eq!(caret(&s), (2, 0));
+        // On the gutter: the line's start.
+        s.click_text(0, 1, 0, Click::SINGLE);
+        assert_eq!(caret(&s), (1, 0));
+    }
+
+    #[test]
+    fn a_double_click_selects_a_word_and_a_triple_click_the_line() {
+        let mut s = searchable("one two\nthree four\n");
+        let gutter = crate::layout::gutter_width(&s.document);
+        s.click_text(0, 1, gutter + 7, DOUBLE);
+        assert_eq!(selected_text(&s), "four");
+        s.click_text(
+            0,
+            0,
+            gutter + 1,
+            Click {
+                count: 3,
+                extend: false,
+            },
+        );
+        assert_eq!(selected_text(&s), "one two\n");
+    }
+
+    #[test]
+    fn shift_extends_and_a_drag_by_words_keeps_the_pressed_word() {
+        let mut s = searchable("one two three\n");
+        let gutter = crate::layout::gutter_width(&s.document);
+        s.click_text(0, 0, gutter + 1, Click::SINGLE);
+        s.click_text(
+            0,
+            0,
+            gutter + 5,
+            Click {
+                count: 1,
+                extend: true,
+            },
+        );
+        assert_eq!(selected_text(&s), "ne t");
+        s.release_mouse();
+
+        s.click_text(0, 0, gutter + 5, DOUBLE);
+        s.drag_text(0, gutter + 9);
+        assert_eq!(selected_text(&s), "two three");
+        // Back past the pressed word: it stays selected, with whole words
+        // before it.
+        s.drag_text(0, gutter + 1);
+        assert_eq!(selected_text(&s), "one two");
+        s.release_mouse();
+        s.drag_text(0, gutter);
+        assert_eq!(selected_text(&s), "one two", "no drag after the release");
+    }
+
+    #[test]
+    fn the_wheel_scrolls_without_moving_the_caret() {
+        let text: String = (0..50).map(|n| format!("{n}\n")).collect();
+        let mut s = searchable(&text);
+        s.scroll_text(0, 5);
+        assert_eq!(s.view.scroll_top, 5);
+        assert_eq!(caret(&s), (0, 0));
+        s.scroll_text(0, -10);
+        assert_eq!(s.view.scroll_top, 0, "stops at the top");
+    }
+
+    #[test]
+    fn a_tab_click_shows_its_document_and_the_tree_opens_by_click() {
+        let mut s = with_tree();
+        s.open(PathBuf::from("/w/a.txt"), "a\n");
+        s.open(PathBuf::from("/w/b.txt"), "b\n");
+        let first = s.panes()[0].tabs[0].title.clone();
+        s.click_tab(0);
+        assert_eq!(s.document.title(), first);
+        // Row 1 of the tree is `Cargo.toml`.
+        let opened = s.click_side_bar(1, Click::SINGLE);
+        assert_eq!(
+            opened,
+            Outcome::OpenFile {
+                path: PathBuf::from("/w/Cargo.toml"),
+                at: None
+            }
+        );
+        assert_eq!(s.focus(), Focus::SideBar, "a single click keeps the tree");
+        s.click_side_bar(1, DOUBLE);
+        assert_eq!(s.focus(), Focus::Editor, "a double click moves to the text");
+        // Row 0 is `src`: a folder toggles.
+        s.click_side_bar(0, Click::SINGLE);
+        assert_eq!(s.directory_wanted().as_deref(), Some(Path::new("/w/src")));
+    }
+
+    #[test]
+    fn a_click_on_a_prompt_row_chooses_it() {
+        let mut s = searchable("x\n");
+        s.run("workbench.action.editor.changeLanguageMode", None, 0);
+        let (row, title) = s
+            .prompt
+            .as_ref()
+            .unwrap()
+            .visible()
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, entry)| entry.title != "Auto Detect")
+            .map(|(row, entry)| (row, entry.title.clone()))
+            .unwrap();
+        assert_eq!(
+            s.click_prompt(row, 0),
+            Outcome::Message(format!("Language: {title}"))
+        );
+        assert!(s.prompt.is_none());
+    }
+
     // ---- The file tree ----------------------------------------------------
 
     /// A session with a workspace whose root has been listed.
@@ -9527,6 +10821,117 @@ mod tests {
             s.focus(),
             Focus::Editor,
             "opening a file puts the keyboard where the file is"
+        );
+    }
+
+    /// A tree of three files at the root, with the keyboard in it.
+    fn with_files() -> Session {
+        let mut s = session();
+        s.resize(100, 30);
+        s.set_workspace_root("/w");
+        s.fill_directory(
+            Path::new("/w"),
+            ["a.rs", "b.rs", "c.rs"]
+                .into_iter()
+                .map(crate::explorer::Entry::file)
+                .collect(),
+        );
+        s.run("workbench.files.action.focusFilesExplorer", None, 0);
+        s
+    }
+
+    /// Presses `space` in the tree and opens what it asks for, as a frontend does.
+    fn space_open(s: &mut Session) {
+        let Outcome::OpenFile { path, .. } = press(s, "space") else {
+            panic!("space on a file opens it");
+        };
+        s.open(path, "text\n");
+    }
+
+    fn previews(s: &Session) -> Vec<(String, bool)> {
+        s.tab_labels()
+            .into_iter()
+            .map(|label| (label.title, label.preview))
+            .collect()
+    }
+
+    #[test]
+    fn files_looked_at_from_the_tree_share_one_preview_tab() {
+        let mut s = with_files();
+        space_open(&mut s);
+        assert_eq!(
+            s.focus(),
+            Focus::SideBar,
+            "space leaves the keyboard in the tree"
+        );
+        press(&mut s, "down");
+        space_open(&mut s);
+        press(&mut s, "down");
+        space_open(&mut s);
+        assert_eq!(previews(&s), [("c.rs".to_owned(), true)]);
+    }
+
+    #[test]
+    fn editing_a_preview_or_keeping_it_makes_the_next_one_open_beside_it() {
+        let mut s = with_files();
+        space_open(&mut s);
+        // Edited: kept.
+        s.run("workbench.action.focusActiveEditorGroup", None, 0);
+        press(&mut s, "x");
+        s.run("workbench.files.action.focusFilesExplorer", None, 0);
+        press(&mut s, "down");
+        space_open(&mut s);
+        assert_eq!(
+            previews(&s),
+            [("a.rs".to_owned(), false), ("b.rs".to_owned(), true)]
+        );
+        // `ctrl+k enter`: kept without an edit.
+        s.run("workbench.action.focusActiveEditorGroup", None, 0);
+        press(&mut s, "ctrl+k");
+        press(&mut s, "enter");
+        assert!(!s.tab_labels()[1].preview);
+        s.run("workbench.files.action.focusFilesExplorer", None, 0);
+        press(&mut s, "down");
+        space_open(&mut s);
+        assert_eq!(s.tab_count(), 3);
+    }
+
+    #[test]
+    fn a_file_opened_any_other_way_is_not_a_preview_and_keeps_one() {
+        let mut s = with_files();
+        space_open(&mut s);
+        // Quick open, a search result, go to definition: a plain `open`.
+        s.open(PathBuf::from("/w/a.rs"), "text\n");
+        assert_eq!(previews(&s), [("a.rs".to_owned(), false)]);
+        s.open(PathBuf::from("/w/z.rs"), "z\n");
+        assert!(!s.tab_labels()[1].preview);
+    }
+
+    #[test]
+    fn with_previews_disabled_the_tree_opens_every_file_in_its_own_tab() {
+        let mut settings = Settings::with_defaults();
+        settings.set(
+            deco_config::Scope::User,
+            "workbench.editor.enablePreview",
+            serde_json::json!(false),
+        );
+        let mut s = Session::new(settings, None, Platform::Linux);
+        s.resize(100, 30);
+        s.set_workspace_root("/w");
+        s.fill_directory(
+            Path::new("/w"),
+            vec![
+                crate::explorer::Entry::file("a.rs"),
+                crate::explorer::Entry::file("b.rs"),
+            ],
+        );
+        s.run("workbench.files.action.focusFilesExplorer", None, 0);
+        space_open(&mut s);
+        press(&mut s, "down");
+        space_open(&mut s);
+        assert_eq!(
+            previews(&s),
+            [("a.rs".to_owned(), false), ("b.rs".to_owned(), false)]
         );
     }
 
@@ -11490,18 +12895,296 @@ mod tests {
     }
 
     #[test]
+    fn the_problems_view_lists_every_file_and_opens_the_one_chosen() {
+        let mut s = session();
+        s.resize(80, 30);
+        s.open(PathBuf::from("/w/a.rs"), "fn main() {}\n");
+        s.set_diagnostics(vec![diagnostic(0, deco_lsp::Severity::Warning, "open")]);
+        s.set_file_diagnostics(
+            PathBuf::from("/w/b.rs"),
+            vec![
+                diagnostic(7, deco_lsp::Severity::Error, "second"),
+                diagnostic(2, deco_lsp::Severity::Error, "first"),
+            ],
+        );
+        assert_eq!(s.markers().len(), 3);
+
+        press(&mut s, "ctrl+shift+m");
+        assert_eq!(s.focus(), Focus::Panel);
+        assert_eq!(s.panel_view(), PanelView::Problems);
+        assert_eq!(s.context.get("problemFocus"), Some(&json!(true)));
+        // Keys move the selection rather than editing the text.
+        press(&mut s, "down");
+        press(&mut s, "down");
+        let row = s.markers().selection().unwrap();
+        assert_eq!(row.diagnostic.message, "second");
+        assert_eq!(s.document.buffer.text(), "fn main() {}\n");
+
+        assert_eq!(
+            press(&mut s, "enter"),
+            Outcome::OpenFile {
+                path: PathBuf::from("/w/b.rs"),
+                at: Some(Position::new(7, 0)),
+            }
+        );
+        assert_eq!(
+            s.focus(),
+            Focus::Editor,
+            "the keyboard goes back to the text"
+        );
+    }
+
+    #[test]
+    fn the_problems_key_hides_the_view_it_focused_and_the_terminal_key_switches_view() {
+        let mut s = with_terminal();
+        press(&mut s, "ctrl+shift+m");
+        assert_eq!(s.panel_view(), PanelView::Problems);
+        // A key in the problems view does not reach the shell.
+        press(&mut s, "x");
+        assert!(s.take_terminal_input(1).is_empty());
+        press(&mut s, "ctrl+`");
+        assert_eq!(s.panel_view(), PanelView::Terminal);
+        assert_eq!(s.focus(), Focus::Panel);
+        press(&mut s, "ctrl+shift+m");
+        press(&mut s, "ctrl+shift+m");
+        assert_eq!(s.focus(), Focus::Editor);
+        assert!(s.regions().panel.is_none());
+    }
+
+    #[test]
+    fn an_empty_publication_or_a_stopped_server_empties_the_problems_view() {
+        let mut s = session();
+        s.set_file_diagnostics(
+            PathBuf::from("/w/b.rs"),
+            vec![diagnostic(0, deco_lsp::Severity::Error, "x")],
+        );
+        s.set_file_diagnostics(PathBuf::from("/w/./b.rs"), Vec::new());
+        assert!(s.markers().is_empty(), "the same file, written differently");
+        s.set_file_diagnostics(
+            PathBuf::from("/w/b.rs"),
+            vec![diagnostic(0, deco_lsp::Severity::Error, "x")],
+        );
+        s.clear_file_diagnostics();
+        assert!(s.markers().is_empty());
+    }
+
+    /// A session with a running terminal of the panel's size.
+    ///
+    /// With the Linux keymap, whatever the host, because the tests press
+    /// `ctrl+shift+p` and `ctrl+shift+v`, which macOS binds to `cmd`.
+    fn with_terminal() -> Session {
+        let mut s = Session::new(Settings::with_defaults(), None, Platform::Linux);
+        s.resize(80, 30);
+        let Outcome::StartTerminal { id: 1, cols, rows } = press(&mut s, "ctrl+`") else {
+            panic!("the first ctrl+` asks for a shell");
+        };
+        assert_eq!(
+            s.terminal_area(),
+            Some((usize::from(cols), usize::from(rows)))
+        );
+        s.terminal_started(1, cols, rows);
+        s
+    }
+
+    #[test]
+    fn keys_go_to_the_terminal_except_the_editor_s_own() {
+        let mut s = with_terminal();
+        assert_eq!(s.focus(), Focus::Panel);
+
+        assert_eq!(press(&mut s, "l"), Outcome::TerminalInput);
+        press(&mut s, "s");
+        press(&mut s, "enter");
+        // `ctrl+k` starts editor chords, but in the terminal it is the shell's.
+        press(&mut s, "ctrl+k");
+        press(&mut s, "ctrl+c");
+        press(&mut s, "up");
+        assert_eq!(s.take_terminal_input(1), b"ls\r\x0b\x03\x1b[A");
+        assert_eq!(s.document.buffer.text(), "", "nothing reached the document");
+
+        // The palette is the editor's, and a key in it is not the shell's.
+        press(&mut s, "ctrl+shift+p");
+        assert!(s.prompt.is_some());
+        press(&mut s, "x");
+        assert!(s.take_terminal_input(1).is_empty());
+        press(&mut s, "escape");
+
+        // `` ctrl+` `` hides the terminal it is in.
+        press(&mut s, "ctrl+`");
+        assert_eq!(s.focus(), Focus::Editor);
+        assert!(s.regions().panel.is_none());
+        assert_eq!(
+            press(&mut s, "ctrl+`"),
+            Outcome::Handled,
+            "a running shell is reused"
+        );
+        assert_eq!(s.focus(), Focus::Panel);
+    }
+
+    #[test]
+    fn output_is_drawn_into_the_screen_and_status_requests_are_answered() {
+        let mut s = with_terminal();
+        s.terminal_output(1, b"hello\r\nworld\x1b[6n");
+        let terminal = s.terminal().expect("started");
+        assert_eq!(terminal.screen().text(), "hello\nworld");
+        assert_eq!(s.take_terminal_input(1), b"\x1b[2;6R");
+    }
+
+    #[test]
+    fn the_history_scrolls_with_shift_pageup_and_typing_returns_to_the_bottom() {
+        let mut s = with_terminal();
+        let lines: String = (0..100).map(|n| format!("{n}\r\n")).collect();
+        s.terminal_output(1, lines.as_bytes());
+        press(&mut s, "shift+pageup");
+        let back = s.terminal().unwrap().back();
+        assert!(back > 0);
+        press(&mut s, "a");
+        assert_eq!(s.terminal().unwrap().back(), 0);
+    }
+
+    #[test]
+    fn the_screen_follows_the_panel_size() {
+        let mut s = with_terminal();
+        assert_eq!(s.fit_terminal(), [], "already the panel's size");
+        s.resize(100, 40);
+        let [(1, cols, rows)] = s.fit_terminal()[..] else {
+            panic!("a new size for the one terminal");
+        };
+        assert_eq!(
+            Some((usize::from(cols), usize::from(rows))),
+            s.terminal_area()
+        );
+        assert_eq!(s.terminal().unwrap().screen().cols(), usize::from(cols));
+    }
+
+    #[test]
+    fn an_exited_terminal_closes_on_the_next_key_and_the_next_toggle_starts_again() {
+        let mut s = with_terminal();
+        s.terminal_exited(1, Some(0));
+        assert!(s
+            .status
+            .as_deref()
+            .is_some_and(|status| status.contains("code 0")));
+        press(&mut s, "x");
+        assert!(s.terminal().is_none());
+        assert_eq!(s.focus(), Focus::Editor);
+        assert!(matches!(
+            press(&mut s, "ctrl+`"),
+            Outcome::StartTerminal { .. }
+        ));
+    }
+
+    /// Starts a second terminal in `s`, which `with_terminal` made, and
+    /// returns its number.
+    fn second_terminal(s: &mut Session) -> u32 {
+        let Outcome::StartTerminal { id, cols, rows } = press(s, "ctrl+shift+`") else {
+            panic!("ctrl+shift+` asks for another shell");
+        };
+        assert_ne!(id, 1, "a number of its own");
+        s.terminal_started(id, cols, rows);
+        id
+    }
+
+    #[test]
+    fn a_new_terminal_is_shown_and_keys_go_to_it_alone() {
+        let mut s = with_terminal();
+        let second = second_terminal(&mut s);
+        assert_eq!(s.terminals().len(), 2);
+        assert_eq!(
+            s.terminal().map(crate::terminal::TerminalPanel::id),
+            Some(second)
+        );
+        press(&mut s, "x");
+        assert_eq!(s.take_terminal_input(second), b"x");
+        assert!(s.take_terminal_input(1).is_empty());
+
+        // Output reaches the terminal it came from, whichever is shown.
+        s.terminal_output(1, b"first");
+        assert_eq!(s.terminal().unwrap().screen().text(), "");
+        press(&mut s, "ctrl+pagedown");
+        assert_eq!(
+            s.terminal().map(crate::terminal::TerminalPanel::id),
+            Some(1),
+            "wraps"
+        );
+        assert_eq!(s.terminal().unwrap().screen().text(), "first");
+        press(&mut s, "ctrl+pageup");
+        assert_eq!(
+            s.terminal().map(crate::terminal::TerminalPanel::id),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn killing_one_terminal_shows_the_other_and_the_last_hides_the_panel() {
+        let mut s = with_terminal();
+        let second = second_terminal(&mut s);
+        assert_eq!(
+            s.run("workbench.action.terminal.kill", None, 0),
+            Outcome::KillTerminal(second)
+        );
+        assert_eq!(
+            s.terminal().map(crate::terminal::TerminalPanel::id),
+            Some(1)
+        );
+        assert!(s.regions().panel.is_some(), "the panel stays for the first");
+        assert_eq!(
+            s.run("workbench.action.terminal.kill", None, 0),
+            Outcome::KillTerminal(1)
+        );
+        assert!(s.terminal().is_none());
+        assert!(s.regions().panel.is_none());
+    }
+
+    #[test]
+    fn an_exited_terminal_among_others_closes_and_the_next_is_shown() {
+        let mut s = with_terminal();
+        let second = second_terminal(&mut s);
+        s.terminal_exited(second, Some(3));
+        assert!(
+            s.status
+                .as_deref()
+                .is_some_and(|status| status.starts_with("Terminal 2 of 2")),
+            "{:?}",
+            s.status
+        );
+        press(&mut s, "x");
+        assert_eq!(
+            s.terminal().map(crate::terminal::TerminalPanel::id),
+            Some(1)
+        );
+        assert_eq!(s.focus(), Focus::Panel, "the panel stays on the first");
+        assert!(
+            s.take_terminal_input(1).is_empty(),
+            "the key only closed it"
+        );
+    }
+
+    #[test]
+    fn every_terminal_follows_the_panel_size() {
+        let mut s = with_terminal();
+        let second = second_terminal(&mut s);
+        s.resize(100, 40);
+        let resized: Vec<u32> = s.fit_terminal().iter().map(|(id, ..)| *id).collect();
+        assert_eq!(resized, [1, second]);
+    }
+
+    #[test]
+    fn pasting_into_the_terminal_is_bracketed_when_asked() {
+        let mut s = with_terminal();
+        s.clipboard.write("echo hi\n");
+        s.terminal_output(1, b"\x1b[?2004h");
+        assert_eq!(press(&mut s, "ctrl+shift+v"), Outcome::TerminalInput);
+        assert_eq!(s.take_terminal_input(1), b"\x1b[200~echo hi\n\x1b[201~");
+    }
+
+    #[test]
     fn an_unimplemented_command_says_which_feature_it_is() {
-        // The panel exists, but the terminal that this key opens is not
-        // implemented.
         let mut s = searchable("x\n");
         assert_eq!(
-            s.run("workbench.action.terminal.toggleTerminal", None, 0),
-            Outcome::Message("Toggle Terminal is not implemented yet".to_owned())
+            s.run("workbench.action.toggleZenMode", None, 0),
+            Outcome::Message("Zen Mode is not implemented yet".to_owned())
         );
-        assert_eq!(
-            s.status.as_deref(),
-            Some("Toggle Terminal is not implemented yet")
-        );
+        assert_eq!(s.status.as_deref(), Some("Zen Mode is not implemented yet"));
     }
 
     #[test]

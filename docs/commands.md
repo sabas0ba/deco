@@ -149,7 +149,7 @@ All of these prompts use the same widget, which is built from the same one-line 
 
 Every command bound in the default keymap either runs or **reports why it does not**:
 
-- A recognised but unimplemented command reports its title, for example `Toggle Terminal is not implemented yet`. These commands are listed in `deco-editor::commands::PENDING`.
+- A recognised but unimplemented command reports its title, for example `Zen Mode is not implemented yet`. These commands are listed in `deco-editor::commands::PENDING`.
 - An unknown identifier reports that the command does not exist: `there is no command \`editor.action.nonsens\``. This usually indicates a typo in `keybindings.json` rather than a missing feature.
 
 A test checks that every default binding is handled or reports an error. Pending commands are excluded from the palette.
@@ -162,4 +162,4 @@ The keyboard-shortcuts editor and the settings UI are not built. Quick open has 
 
 Search in files has no persistent results view. [Regular expressions](find-and-replace.md#regular-expressions) are toggled with `alt+r` while the query prompt is open. The matches are shown in a picker, so opening a second match requires pressing `ctrl+shift+f` again. Replacing across the workspace is built (`ctrl+shift+h`, documented in [Find and replace](find-and-replace.md#replacing-across-the-workspace)), but it asks for the replacement in a second prompt instead of showing the matches and replacement together as a search view would.
 
-The GPU frontend cannot draw prompts, so it rejects `ctrl+g`, `ctrl+shift+p` and `ctrl+p` with a message instead of opening an invisible prompt that captures the keyboard. `ctrl+shift+o` is not available there because it is gated on a language-server capability, and the GPU frontend has no language-server client.
+The GPU frontend draws the same prompts, and runs the same frontend commands, as the terminal frontend, because both are driven by the same `deco_tui::Driver`.

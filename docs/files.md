@@ -13,6 +13,7 @@ The workspace tree is shown in the [side bar](chrome.md). `ctrl+b` shows it, `ct
 | `←` | `list.collapse` — closes a folder, or goes up to the one above |
 | `home` `end` | `list.focusFirst`, `list.focusLast` |
 | `enter` | `list.select` — opens a file, toggles a folder |
+| `space` | `filesExplorer.openFilePreserveFocus` — opens a file and keeps the keyboard in the tree |
 | `escape` | `workbench.action.focusActiveEditorGroup` |
 | `ctrl+n` | `explorer.newFile` |
 | `ctrl+shift+n` | `explorer.newFolder` |
@@ -24,6 +25,8 @@ The workspace tree is shown in the [side bar](chrome.md). `ctrl+b` shows it, `ct
 `→` and `←` each have two actions, as in VS Code's explorer. Right expands the selected folder, or moves into it if it is already expanded. Left collapses the folder, or moves to the parent when the selection is a file or a collapsed folder.
 
 **Enter moves focus to the editor.** Opening a file moves keyboard focus into the editor, so you can type without another keystroke. The animation types `// ` immediately after `enter` to show this. Enter on a *folder* opens it and keeps focus in the tree.
+
+**`space` opens a file and stays in the tree.** Files opened from the tree are [previews](tabs.md#previews), so walking the tree with `↓` and `space` shows one file after another in a single tab rather than opening a tab for each.
 
 ## What it costs to open a big workspace
 
@@ -37,7 +40,7 @@ For the same reason, the tree reads one level at a time when revealing a file. `
 
 The tree does not read the filesystem. `deco-editor`'s `Explorer` stores the directory contents it has received and requests missing ones; the frontend provides them using `std::fs`. The core contains no `read_dir`, so the editing code, including this tree, can be tested without a filesystem.
 
-The same design lets the tree work on a **remote** workspace: the request is answered over the connection instead, and the model is unchanged. The first version derives a remote directory's contents from the whole-workspace listing that the protocol already provides, which is the same listing `ctrl+p` requests on every press. A per-directory request would be cheaper, but requires a protocol change.
+The same design lets the tree work on a **remote** workspace: the request is answered over the connection instead, and the model is unchanged. A remote directory is read with `fs.dir`, one directory at a time, which reports each entry's kind, so an empty folder is shown. With an older remote deco that lacks it, a directory's contents are derived from the whole-workspace file listing, which cannot show empty folders.
 
 ## Changing the files themselves
 
@@ -86,7 +89,7 @@ The symlink check has a similar race: a directory can be replaced between the ch
 
 **Rename and delete act on the entry type the tree was showing**, not on what is on disk when the frontend performs the operation. A folder replaced by a file since it was read is refused rather than moved as a folder, which would retarget every tab below the old path to a regular file.
 
-Delete follows the same rule. The confirmation names a file or a folder, and only that type is deleted. A file replaced by a directory since the tree last read it is refused rather than deleted recursively. The tree has no filesystem watcher, so its view can be out of date.
+Delete follows the same rule. The confirmation names a file or a folder, and only that type is deleted. A file replaced by a directory since the tree last read it is refused rather than deleted recursively. The tree reads its directories again only every two seconds, so its view can be out of date.
 
 Deleting an open file detaches its tab rather than closing it. The buffer is kept, its path is cleared, and the status line reports this, so you can save the text elsewhere. The file's diagnostics are removed, and the language server is told that the document is closed.
 
@@ -106,7 +109,7 @@ A rename that only changes capitalisation works on a case-insensitive filesystem
 
 Accepting the rename prompt without editing it does nothing. The comparison is made before the text is trimmed, so on a filesystem that allows a name such as `" report "`, pressing enter does not rename the file.
 
-Over a [remote connection](remote.md), these operations are refused with a message naming the operation. The protocol supports reading, writing and listing, but not create, rename or delete yet. Performing the operation locally would change a file on the local machine while reporting success for the remote one.
+Over a [remote connection](remote.md), the same operations run on the remote machine. The server carries them out with the same code as the local editor (`deco_remote::file_ops`), so a create never replaces an entry, a rename never lands on another file, and an undo is refused when the entry has changed since. Every path is confined to the served directory: the parent is resolved there, following links, and the final component is acted on as named, so deleting a link removes the link and never its target. A failure is reported with the path relative to the workspace. Because the remote's disk cannot be checked from here, a failed recursive delete re-reads the affected directories through the connection and drops the tree's undo history, but leaves tabs attached. A remote deco older than this protocol method is refused with a message to update it, rather than sent the extension API's `fs.rename` and `fs.delete`, which overwrite.
 
 ## Two kinds of empty
 
@@ -119,9 +122,9 @@ this workspace is empty
 
 ## Not built yet
 
-**The tree does not detect changes on disk.** A file created by another program appears when the directory is read again. There is no filesystem watcher. A watcher has platform-specific failure modes and should be implemented as a separate change.
+**Changes on disk are found by reading again, not by a watcher.** While the tree is on screen, the directories it shows are read again every two seconds, at most 64 per pass with each pass continuing where the last stopped, so a file another program creates, renames or deletes appears within two seconds. The selection stays on the same file when rows are added above it, and a folder that disappears is forgotten with its expansion state. A hidden tree is not read; it is brought up to date by the first pass after it is shown. This is local only: a remote tree changes only when a directory is read again, such as after a change made from the tree. A filesystem watcher would report sooner, but has platform-specific failure modes and would add a dependency.
 
-**No mouse, and no drag.** The tree is keyboard-only in both frontends, because mouse support has not been implemented in the GPU frontend. Moving a file to another folder is therefore not possible: rename accepts a name, not a path.
+**No drag.** A click selects and opens a row (see [The mouse](mouse.md)), but a row cannot be dragged, so moving a file to another folder is not possible: rename accepts a name, not a path.
 
 **Creating, renaming and deleting are not `WorkspaceEdit`s.** They use the same division of responsibility, where the core decides and the frontend accesses the disk, but not the same type. A `WorkspaceEdit` describes edits *within* files, and a file that does not exist yet has no text to edit. Like a `WorkspaceEdit`, a rename updates the file and its tab together.
 

@@ -44,6 +44,26 @@ impl Clipboard for MemoryClipboard {
 pub enum Outcome {
     /// The command ran; redraw.
     Handled,
+    /// A terminal in the panel should start a shell of `cols` by `rows`.
+    ///
+    /// The frontend starts it and reports back with
+    /// [`Session::terminal_started`](crate::Session::terminal_started) or
+    /// [`Session::terminal_failed`](crate::Session::terminal_failed), naming
+    /// it by `id` in those and every later call about it.
+    StartTerminal {
+        /// The terminal's number, unique in the session.
+        id: u32,
+        /// Columns.
+        cols: u16,
+        /// Rows.
+        rows: u16,
+    },
+    /// The key went to the active terminal. The bytes are waiting in
+    /// [`Session::take_terminal_input`](crate::Session::take_terminal_input).
+    TerminalInput,
+    /// The program of the terminal numbered this should be stopped; the
+    /// session has already dropped its screen.
+    KillTerminal(u32),
     /// No command with that identifier exists here.
     ///
     /// Not necessarily an error: a frontend implements commands the core cannot,
@@ -170,6 +190,22 @@ pub enum Outcome {
     /// An untitled document never produces this. There is nothing to read, so
     /// the session reverts it to empty itself.
     Revert,
+    /// The document's file should be read again in this encoding, which the
+    /// user chose, whatever byte order mark it starts with.
+    ///
+    /// The frontend reads it with [`deco_encoding::decode_as`], records the
+    /// encoding with [`Session::set_encoding_of`](crate::Session::set_encoding_of)
+    /// and passes the text to [`Session::revert_to`](crate::Session::revert_to).
+    /// The session produces this only for a clean document with a path, so
+    /// no edit is lost.
+    ReopenWithEncoding(deco_encoding::Encoding),
+    /// The document should be written in this encoding, which then becomes
+    /// its encoding.
+    ///
+    /// The frontend saves as for [`Outcome::Save`], and keeps the document's
+    /// previous encoding if the write fails, so the status bar never names an
+    /// encoding the file is not in.
+    SaveWithEncoding(deco_encoding::Encoding),
     /// Every unsaved document should be written to disk.
     ///
     /// Carries no paths or bytes, for the same reason as [`Outcome::Save`]: the
@@ -281,7 +317,7 @@ impl PaletteEntry {
 ///
 /// A key bound to a command with no handler does nothing, which looks the same
 /// as an editor that has stopped responding. Listing the commands here lets the
-/// editor show a message such as `Toggle Terminal is not implemented yet`. A test
+/// editor show a message such as `Zen Mode is not implemented yet`. A test
 /// also checks that every command the default keymap binds either has a
 /// handler or is on this list, so a new binding cannot be added without a
 /// handler by accident.
@@ -291,12 +327,6 @@ impl PaletteEntry {
 ///
 /// An identifier is removed from this list when the feature is implemented.
 pub const PENDING: &[(&str, &str)] = &[
-    // The panel exists, but a terminal for it needs a PTY dependency. See
-    // docs/roadmap.md.
-    (
-        "workbench.action.terminal.toggleTerminal",
-        "Toggle Terminal",
-    ),
     ("workbench.action.toggleZenMode", "Zen Mode"),
     // Needs a font size the frontend can change. The terminal frontend does not
     // control the font size.
@@ -370,6 +400,39 @@ pub const PALETTE: &[(&str, &str)] = &[
     ),
     ("workbench.action.focusPanel", "View: Focus into Panel"),
     (
+        "workbench.action.terminal.toggleTerminal",
+        "View: Toggle Terminal",
+    ),
+    (
+        "workbench.actions.view.problems",
+        "View: Toggle Problems (Errors, Warnings, Infos)",
+    ),
+    ("workbench.action.keepEditor", "View: Keep Editor"),
+    (
+        "workbench.action.terminal.kill",
+        "Terminal: Kill the Active Terminal Instance",
+    ),
+    (
+        "workbench.action.terminal.new",
+        "Terminal: Create New Terminal",
+    ),
+    (
+        "workbench.action.terminal.focusNext",
+        "Terminal: Focus Next Terminal",
+    ),
+    (
+        "workbench.action.terminal.focusPrevious",
+        "Terminal: Focus Previous Terminal",
+    ),
+    (
+        "workbench.action.terminal.paste",
+        "Terminal: Paste into Active Terminal",
+    ),
+    (
+        "workbench.action.terminal.copySelection",
+        "Terminal: Copy Selection",
+    ),
+    (
         "workbench.action.focusActiveEditorGroup",
         "View: Focus Active Editor Group",
     ),
@@ -418,6 +481,10 @@ pub const PALETTE: &[(&str, &str)] = &[
     (
         "workbench.action.editor.changeLanguageMode",
         "Change Language Mode",
+    ),
+    (
+        "workbench.action.editor.changeEncoding",
+        "Change File Encoding",
     ),
     ("workbench.action.quit", "Quit"),
     ("workbench.action.nextEditor", "Next Editor"),

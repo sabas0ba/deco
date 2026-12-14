@@ -101,9 +101,31 @@ The substitution is applied at every terminal write, not only where the document
 
 The renderer substitutes characters in the document according to the setting. The painter and the command-line output substitute them unconditionally. Applying the substitution at the write also covers output sources added later.
 
+### Bidirectional formatting characters
+
+`U+202E` and related characters reorder the characters around them, so a line can display differently from the code a compiler reads. This is the Trojan Source attack (CVE-2021-42574). deco draws each of them as `␦` (U+2426) in the theme's `editorUnicodeHighlight.border` colour, or `editorWarning.foreground` when the theme does not set it, and never writes the character itself to the terminal.
+
+The characters covered are the embeddings, overrides and isolates of Unicode's bidirectional algorithm (U+202A–U+202E, U+2066–U+2069) and the marks U+200E, U+200F and U+061C. Each marker takes one column, as the character was counted, so the layout does not change.
+
+The marker is drawn even with `editor.renderControlCharacters` set to `false`, because a blank would hide the reordering. The painter replaces these characters in file names, search results and other text as it does control characters.
+
+### Invisible characters
+
+The zero-width space (U+200B), the zero-width non-joiner and joiner (U+200C, U+200D), the word joiner and invisible operators (U+2060–U+2064), a byte order mark inside a line (U+FEFF), the soft hyphen (U+00AD) and U+180E have no visible form. With `editor.unicodeHighlight.invisibleCharacters` (default `true`, as in VS Code) each is drawn as the same `␦` marker; set to `false`, each is drawn as a blank.
+
+Neither setting writes the character itself. The layout gives every cluster at least one column, and a terminal draws these in none, so writing one would move the rest of the row one column left of the caret. A joiner *inside* a cluster, such as the U+200D in a family emoji or a ZWNJ after a letter, is part of that cluster and is drawn with it; only a joiner standing on its own is marked.
+
+### Combining marks and other clusters
+
+Text is measured and drawn by extended grapheme cluster (UAX #29): what a reader sees as one character, even when it is several. A letter with a combining accent (`e` + U+0301), a kana with a voicing mark (`か` + U+3099), an Indic conjunct, a flag of two regional indicators, and an emoji joined with U+200D each take the columns of one character, are wrapped as one unit, and are passed over by one press of `left` or `right`. The caret, selections and wrapping all use the same measurement, so the caret stays on the character it is next to.
+
+A cluster's width is the width of the whole sequence: two columns for an East Asian wide character or an emoji, one otherwise. A terminal that draws an emoji sequence as its separate parts disagrees with this and shifts the rest of that row; the editor cannot detect how the terminal draws it.
+
+This is separate from surrogate pairs. A character outside the Basic Multilingual Plane, such as most emoji and CJK Extension B, is two UTF-16 code units; positions are converted at that boundary, as LSP requires, and such a character has always been one character to the caret.
+
 ### What this does not cover
 
-**Bidirectional overrides.** `U+202E` and related characters reorder the surrounding characters, so a line can display differently from its actual content. This is the Trojan Source class of attack, which matters most in code that will be compiled. These characters are printable rather than control characters, so this substitution does not change them. VS Code handles them with a separate setting (`editor.unicodeHighlight.*`) that deco does not read.
+Characters that look like others (`editor.unicodeHighlight.ambiguousCharacters` and `.nonBasicASCII` in VS Code) are not marked. The GPU frontend draws the same stand-ins, from the same frame.
 
 ## Copy and paste with the system clipboard
 
@@ -114,7 +136,7 @@ In the terminal, `ctrl+c` and `ctrl+x` also put the text on the system clipboard
 - A copy larger than 1 MiB stays inside deco.
 - `"deco.clipboard.osc52": false` keeps copies inside deco, for a terminal that prints the sequence instead of acting on it.
 
-The GPU frontend does not use the system clipboard yet.
+The GPU frontend does not use the system clipboard yet: copies stay inside deco, since a window has no terminal to send OSC 52 to.
 
 ## Auto-closing brackets
 
@@ -228,7 +250,6 @@ The indent affects the wrap itself: a row indented by four columns has four fewe
 ### What is not there
 
 - **A wrap marker.** VS Code draws none either, but some editors mark the break. In deco, the blank gutter on a continuation row is the only indication.
-- **The GPU frontend does not wrap.** It has no chrome yet and lays out one line per row. See the [README](https://github.com/sabas0ba/deco#readme).
 
 Pressing `alt+z` does not write the setting anywhere, because deco [does not write configuration files](configuration.md#colour-themes). The toggle applies per document, and therefore per tab, so turning it on for one Markdown file does not affect code in another tab. Pressing it twice restores the configured `editor.wordWrap` value, including a `[language]` override, rather than assuming `"on"`.
 

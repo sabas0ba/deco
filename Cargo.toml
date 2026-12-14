@@ -4,6 +4,7 @@ members = [
     "crates/deco",
     "crates/deco-core",
     "crates/deco-config",
+    "crates/deco-encoding",
     "crates/deco-e2e",
     "crates/deco-editor",
     "crates/deco-ext",
@@ -14,6 +15,7 @@ members = [
     "crates/deco-gui",
     "crates/deco-remote",
     "crates/deco-scm",
+    "crates/deco-term",
     "crates/deco-syntax",
     "xtask",
 ]
@@ -32,6 +34,7 @@ authors = ["deco contributors"]
 [workspace.dependencies]
 deco-core = { path = "crates/deco-core", version = "0.1.0" }
 deco-config = { path = "crates/deco-config", version = "0.1.0" }
+deco-encoding = { path = "crates/deco-encoding", version = "0.1.0" }
 deco-keymap = { path = "crates/deco-keymap", version = "0.1.0" }
 deco-theme = { path = "crates/deco-theme", version = "0.1.0" }
 deco-ext = { path = "crates/deco-ext", version = "0.1.0" }
@@ -40,6 +43,7 @@ deco-lsp = { path = "crates/deco-lsp", version = "0.1.0" }
 deco-remote = { path = "crates/deco-remote", version = "0.1.0" }
 deco-scm = { path = "crates/deco-scm", version = "0.1.0" }
 deco-syntax = { path = "crates/deco-syntax", version = "0.1.0" }
+deco-term = { path = "crates/deco-term", version = "0.1.0" }
 deco-tui = { path = "crates/deco-tui", version = "0.1.0" }
 deco-gui = { path = "crates/deco-gui", version = "0.1.0" }
 

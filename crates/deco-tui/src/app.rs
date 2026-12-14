@@ -2,11 +2,15 @@
 
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use crossterm::event::{self, Event};
-use crossterm::style::{Color, ResetColor, SetBackgroundColor, SetForegroundColor};
+use crossterm::style::{
+    Attribute, Color, ResetColor, SetAttribute, SetBackgroundColor, SetForegroundColor,
+};
 use crossterm::{cursor, execute, queue, terminal};
 use deco_editor::{Outcome, Session};
 use deco_keymap::keys::Chord;
@@ -14,38 +18,107 @@ use deco_theme::Rgba;
 
 use crate::keys::chord_from_event;
 use crate::lsp::Lsp;
+use crate::mouse::{Action, Button, Hit, Mouse};
 use crate::render::{self, Frame};
+use deco_editor::Click;
 
 /// Restores the terminal when it goes out of scope.
 ///
 /// A panic inside the event loop must not leave the terminal in raw mode on the
-/// alternate screen with no echo, so teardown runs on drop rather than at the
-/// end of `run`.
+/// alternate screen with no echo, and with the mouse taken, so teardown runs
+/// on drop rather than at the end of `run`. The release profile aborts on a
+/// panic, which runs no destructor, so there a panic hook does the same
+/// teardown before the process ends (see [`install_panic_hook`]).
 struct TerminalGuard;
 
+/// What the running [`TerminalGuard`] has taken and not yet given back:
+/// [`NOTHING`], [`SCREEN`] (raw mode and the alternate screen) or
+/// [`SCREEN_AND_MOUSE`]. The guard's drop and the panic hook both give it
+/// back, and whichever runs first clears it, so the terminal is restored
+/// once.
+static TAKEN: AtomicU8 = AtomicU8::new(NOTHING);
+const NOTHING: u8 = 0;
+const SCREEN: u8 = 1;
+const SCREEN_AND_MOUSE: u8 = 2;
+
 impl TerminalGuard {
-    fn enter() -> Result<Self> {
+    /// Takes the terminal: raw mode, the alternate screen, and with `mouse`
+    /// the mouse, whose events then reach deco rather than the terminal's own
+    /// selection.
+    fn enter(mouse: bool) -> Result<Self> {
+        install_panic_hook();
         terminal::enable_raw_mode().context("could not put the terminal into raw mode")?;
+        TAKEN.store(SCREEN, Ordering::SeqCst);
+        let guard = Self;
         execute!(io::stdout(), terminal::EnterAlternateScreen, cursor::Hide)?;
-        Ok(Self)
+        if mouse {
+            // Recorded before the request, so a failure part-way still gives
+            // the mouse back; disabling capture that was never enabled is
+            // harmless.
+            TAKEN.store(SCREEN_AND_MOUSE, Ordering::SeqCst);
+            execute!(io::stdout(), event::EnableMouseCapture)?;
+        }
+        Ok(guard)
     }
 }
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
-        // Nothing useful can be done about a failure here, and returning early
-        // would skip the rest of the restoration.
-        //
-        // The cursor shape is restored along with the screen. `editor.cursorStyle`
-        // applies only while deco is running and must not persist in the shell.
-        let _ = execute!(
-            io::stdout(),
-            cursor::SetCursorStyle::DefaultUserShape,
-            cursor::Show,
-            terminal::LeaveAlternateScreen
-        );
-        let _ = terminal::disable_raw_mode();
+        give_back();
     }
+}
+
+/// Restores what [`TAKEN`] records, if anything, and clears it.
+fn give_back() {
+    let mouse = match take_record() {
+        None => return,
+        Some(mouse) => mouse,
+    };
+    // Nothing useful can be done about a failure here, and returning early
+    // would skip the rest of the restoration.
+    //
+    // The cursor shape is restored along with the screen. `editor.cursorStyle`
+    // applies only while deco is running and must not persist in the shell.
+    if mouse {
+        let _ = execute!(io::stdout(), event::DisableMouseCapture);
+    }
+    let _ = execute!(
+        io::stdout(),
+        cursor::SetCursorStyle::DefaultUserShape,
+        cursor::Show,
+        terminal::LeaveAlternateScreen
+    );
+    let _ = terminal::disable_raw_mode();
+}
+
+/// Clears [`TAKEN`] and returns what it recorded: `None` when nothing was
+/// taken, otherwise whether the mouse was.
+fn take_record() -> Option<bool> {
+    match TAKEN.swap(NOTHING, Ordering::SeqCst) {
+        NOTHING => None,
+        taken => Some(taken == SCREEN_AND_MOUSE),
+    }
+}
+
+/// Installs, once per process, a panic hook that gives the terminal back
+/// before the previous hook prints the panic, so the message lands on the
+/// normal screen and the shell is usable after the process aborts.
+///
+/// Only where a panic aborts. Where it unwinds, the guard's drop restores the
+/// terminal when the event loop's thread unwinds, and a panic on another
+/// thread must not take the terminal from an editor that keeps running.
+fn install_panic_hook() {
+    if !cfg!(panic = "abort") {
+        return;
+    }
+    static INSTALLED: Once = Once::new();
+    INSTALLED.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            give_back();
+            previous(info);
+        }));
+    });
 }
 
 /// The caret shape set by `editor.cursorStyle`, or `None` to keep the
@@ -89,6 +162,204 @@ fn to_crossterm(color: Rgba) -> Color {
     }
 }
 
+/// Which machine the terminal's shell runs on.
+enum TerminalAt {
+    /// This one.
+    Here,
+    /// The remote machine of a remote session, through this transport
+    /// command; `None` when the remote deco cannot run a terminal.
+    Remote(Option<deco_remote::transport::Command>),
+}
+
+/// Starts the shell for the panel's terminal `id`, in the workspace's
+/// directory.
+fn start_terminal(
+    session: &mut Session,
+    terminals: &mut Vec<Shell>,
+    at: &TerminalAt,
+    root: Option<&Path>,
+    (id, cols, rows): (u32, u16, u16),
+) {
+    match at {
+        TerminalAt::Here => {}
+        TerminalAt::Remote(None) => {
+            session.terminal_failed(id, "the remote deco cannot run a terminal; update it");
+            return;
+        }
+        // The remote's own shell, in the workspace the remote serves; see
+        // `deco_remote::pty`.
+        TerminalAt::Remote(Some(command)) => {
+            match deco_remote::pty::RemotePty::spawn(command, cols, rows) {
+                Ok(pty) => {
+                    terminals.push(Shell {
+                        id,
+                        pty: Backend::Remote(pty),
+                        quiet_since: None,
+                    });
+                    session.terminal_started(id, cols, rows);
+                }
+                Err(error) => {
+                    session.terminal_failed(id, &format!("{}: {error}", command.program));
+                }
+            }
+            return;
+        }
+    }
+    let mut problems = Vec::new();
+    let mut command = crate::terminal::shell(&session.settings, &mut problems);
+    session.problems.extend(problems);
+    command.cwd = root.filter(|root| root.is_dir()).map(Path::to_path_buf);
+    // A profile's own variables win over the ones every shell gets.
+    let profile_env = std::mem::take(&mut command.env);
+    command.env = crate::terminal::environment();
+    command.env.extend(profile_env);
+    match deco_term::pty::Pty::spawn(&command, deco_term::pty::Size { cols, rows }) {
+        Ok(pty) => {
+            terminals.push(Shell {
+                id,
+                pty: Backend::Here(pty),
+                quiet_since: None,
+            });
+            session.terminal_started(id, cols, rows);
+        }
+        Err(error) => {
+            let program = command.program.to_string_lossy().into_owned();
+            session.terminal_failed(id, &format!("{program}: {error}"));
+        }
+    }
+}
+
+/// Moves bytes between every shell and the session: their output into their
+/// screens, and keys and status replies to them. Returns whether a screen
+/// changed.
+fn pump_terminal(terminals: &mut Vec<Shell>, session: &mut Session) -> bool {
+    let mut changed = false;
+    terminals.retain_mut(|shell| {
+        let (screen_changed, running) = pump_shell(shell, session);
+        changed |= screen_changed;
+        running
+    });
+    changed
+}
+
+/// [`pump_terminal`] for one shell. Returns whether its screen changed and
+/// whether it is still running.
+fn pump_shell(shell: &mut Shell, session: &mut Session) -> (bool, bool) {
+    let mut changed = false;
+    let output = shell.pty.read();
+    if !output.bytes.is_empty() {
+        session.terminal_output(shell.id, &output.bytes);
+        changed = true;
+    }
+    let input = session.take_terminal_input(shell.id);
+    if !input.is_empty() {
+        if let Err(error) = shell.pty.write(&input) {
+            session.status = Some(format!("could not write to the terminal: {error}"));
+        }
+    }
+    // The terminal is finished when its output has ended: the shell and
+    // everything it started have closed it, so nothing written is lost. The
+    // Windows pseudo console keeps its output open after the program exits,
+    // so there an exit is also accepted once the output has been quiet for
+    // `EXIT_GRACE`, which leaves time for the last output to arrive.
+    let code = shell.pty.exit_code();
+    let quiet_since = if output.bytes.is_empty() {
+        *shell.quiet_since.get_or_insert_with(Instant::now)
+    } else {
+        shell.quiet_since = None;
+        Instant::now()
+    };
+    if output.ended || (code.is_some() && quiet_since.elapsed() >= EXIT_GRACE) {
+        // The output can end a moment before the shell can be reaped. All of
+        // it has arrived, so waiting here for the exit code loses nothing.
+        let mut code = code;
+        for _ in 0..20 {
+            if code.is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+            code = shell.pty.exit_code();
+        }
+        session.terminal_exited(shell.id, code);
+        return (true, false);
+    }
+    (changed, true)
+}
+
+/// How long a shell that has exited may stay quiet before its terminal is
+/// treated as finished, when its output does not end on its own.
+const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// A shell's pseudo-terminal and when its output last went quiet.
+struct Shell {
+    /// The session's number for the terminal it runs in.
+    id: u32,
+    pty: Backend,
+    quiet_since: Option<Instant>,
+}
+
+/// A pseudo-terminal here or on the remote machine, driven the same way.
+enum Backend {
+    Here(deco_term::pty::Pty),
+    Remote(deco_remote::pty::RemotePty),
+}
+
+impl Backend {
+    fn read(&mut self) -> deco_term::pty::Output {
+        match self {
+            Self::Here(pty) => pty.read(),
+            Self::Remote(pty) => {
+                let output = pty.read();
+                deco_term::pty::Output {
+                    bytes: output.bytes,
+                    ended: output.ended,
+                }
+            }
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        match self {
+            Self::Here(pty) => pty.write(bytes),
+            Self::Remote(pty) => pty.write(bytes),
+        }
+    }
+
+    fn resize(&mut self, size: deco_term::pty::Size) -> std::io::Result<()> {
+        match self {
+            Self::Here(pty) => pty.resize(size),
+            Self::Remote(pty) => pty.resize(size.cols, size.rows),
+        }
+    }
+
+    fn exit_code(&mut self) -> Option<i32> {
+        match self {
+            Self::Here(pty) => pty.exit_code(),
+            Self::Remote(pty) => pty.exit_code(),
+        }
+    }
+}
+
+/// Whether the program in the shown terminal asked for mouse events and
+/// receives this one. Shift keeps the mouse for the editor, so text can still
+/// be selected over a program that took it, as in xterm.
+fn program_wants_mouse(session: &Session, event: Mouse) -> bool {
+    !event.shift
+        && session.terminal().is_some_and(|terminal| {
+            terminal.exited().is_none()
+                && terminal.screen().modes().mouse != deco_term::screen::MouseTracking::Off
+        })
+}
+
+/// Passes a new panel size on to every shell.
+fn fit_terminal(terminals: &mut [Shell], session: &mut Session) {
+    for (id, cols, rows) in session.fit_terminal() {
+        if let Some(shell) = terminals.iter_mut().find(|shell| shell.id == id) {
+            let _ = shell.pty.resize(deco_term::pty::Size { cols, rows });
+        }
+    }
+}
+
 /// Writes a frame to the terminal.
 fn paint(out: &mut impl Write, frame: &Frame, style: Option<cursor::SetCursorStyle>) -> Result<()> {
     queue!(out, cursor::Hide, cursor::MoveTo(0, 0))?;
@@ -100,12 +371,18 @@ fn paint(out: &mut impl Write, frame: &Frame, style: Option<cursor::SetCursorSty
                 SetForegroundColor(to_crossterm(span.fg)),
                 SetBackgroundColor(to_crossterm(span.bg))
             )?;
+            if span.italic {
+                queue!(out, SetAttribute(Attribute::Italic))?;
+            }
             // All text is made printable before it reaches the terminal. The renderer
             // already substitutes document text. This covers everything else, such as
             // a file name containing an escape byte or a search result containing a
             // line from another file. A terminal interprets what is written to it, and
             // `\x1b]52;c;…` writes the clipboard.
             out.write_all(render::sanitise(&span.text).as_bytes())?;
+            if span.italic {
+                queue!(out, SetAttribute(Attribute::NoItalic))?;
+            }
         }
         queue!(out, ResetColor)?;
     }
@@ -197,6 +474,9 @@ pub struct RemoteSession {
     pub scm: Option<deco_remote::Client>,
     /// Where language servers run, which is the same machine.
     pub location: crate::lsp::Location,
+    /// The transport command that runs a terminal on the remote machine, or
+    /// `None` when the remote deco is too old to run one.
+    pub terminal: Option<deco_remote::transport::Command>,
 }
 
 /// The editor, optionally against a remote workspace.
@@ -213,7 +493,13 @@ pub fn run_with(
     path: Option<PathBuf>,
     remote: Option<RemoteSession>,
 ) -> Result<()> {
-    let _guard = TerminalGuard::enter()?;
+    // `deco.mouse: false` leaves the mouse to the terminal, for selecting
+    // text with it as in any other program.
+    let mouse = session
+        .settings
+        .get_bool("deco.mouse", None)
+        .unwrap_or(true);
+    let _guard = TerminalGuard::enter(mouse)?;
     let started = Instant::now();
     let mut out = io::stdout();
 
@@ -246,7 +532,7 @@ pub fn run_with(
         // server diagnostics arrive while the user is idle instead of on the next
         // keystroke. The interval is short enough for results to appear promptly
         // and long enough that an idle editor does not busy-loop.
-        if !event::poll(LSP_POLL_INTERVAL)? {
+        if !event::poll(driver.poll_interval())? {
             driver.idle(session, elapsed_ms(started))?;
             continue;
         }
@@ -262,6 +548,13 @@ pub fn run_with(
                 }
             }
             Event::Resize(width, height) => driver.resize(session, width, height),
+            Event::Mouse(event) => {
+                let event = crate::keys::mouse_from_event(event);
+                let flow = driver.mouse(session, event, elapsed_ms(started))?;
+                if flow == Flow::Quit {
+                    break;
+                }
+            }
             _ => {}
         }
     }
@@ -368,7 +661,43 @@ pub struct Driver {
     disk: crate::disk::DiskWatch,
     /// Copies waiting to be sent to the terminal's clipboard.
     clipboard: crate::clipboard::Pending,
+    /// The shells running in the panel's terminals.
+    terminals: Vec<Shell>,
+    /// Which machine a terminal's shell runs on.
+    terminal_at: TerminalAt,
+    /// When the file tree's shown directories were last read again.
+    tree_refreshed_ms: Option<u64>,
+    /// Where the next tree refresh starts in the list of shown directories,
+    /// so a tree with more than [`TREE_REFRESH_LIMIT`] of them is covered over
+    /// successive passes rather than always from the top.
+    tree_refresh_from: usize,
+    /// What the primary button is holding between a press and its release.
+    held: Held,
+    /// The last press of the primary button: its cell, when, and how many
+    /// quick presses it ended, for double and triple clicks.
+    last_press: Option<((u16, u16), u64, u8)>,
 }
+
+/// What a press of the primary button started, which a drag continues.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Held {
+    /// Nothing a drag moves.
+    Nothing,
+    /// A selection in the text, of the group whose top-left cell is this.
+    Text { top: u16, left: u16 },
+    /// A selection in the shown terminal, whose screen starts at this cell.
+    Terminal { top: u16, left: u16 },
+    /// Mouse events the program in the shown terminal asked for, whose screen
+    /// starts at this cell.
+    Program { top: u16, left: u16 },
+}
+
+/// How close in time two presses on one cell must be to count as one double
+/// or triple click.
+const MULTI_CLICK_MS: u64 = 400;
+
+/// Rows the wheel scrolls per step, as VS Code scrolls the text.
+const WHEEL_ROWS: isize = 3;
 
 impl Driver {
     /// Starts a language server, scans the extension directories and sizes the
@@ -396,12 +725,17 @@ impl Driver {
             }
         }
 
+        let mut remote_terminal = None;
         let (location, remote, remote_scm, is_remote) = match remote {
             Some(RemoteSession {
                 client,
                 scm,
                 location,
-            }) => (location, Some(client), scm, true),
+                terminal,
+            }) => {
+                remote_terminal = terminal;
+                (location, Some(client), scm, true)
+            }
             None => (crate::lsp::Location::Here, None, None, false),
         };
         let workspace_roots = match &location {
@@ -415,6 +749,9 @@ impl Driver {
         // them.
         lsp.attach(session);
         session.frontend_commands = frontend_commands();
+        // A remote server sends and receives text, which it reads and writes
+        // as UTF-8, so no other encoding can be chosen.
+        session.set_utf8_only(is_remote);
 
         // The file tree root. The language server and quick open use the same
         // root, so `ctrl+p` and the tree show the same workspace. In a remote
@@ -475,6 +812,16 @@ impl Driver {
             tree_root,
             disk,
             clipboard,
+            terminals: Vec::new(),
+            terminal_at: if is_remote {
+                TerminalAt::Remote(remote_terminal)
+            } else {
+                TerminalAt::Here
+            },
+            tree_refreshed_ms: None,
+            tree_refresh_from: 0,
+            held: Held::Nothing,
+            last_press: None,
         }
     }
 
@@ -488,6 +835,8 @@ impl Driver {
         // The find bar uses a row, so the text area's height depends on whether
         // it is open, which the last keypress may have changed.
         resize(session, self.width, self.height);
+        // The panel may have changed size with it.
+        fit_terminal(&mut self.terminals, session);
         // The marks are derived from the buffer, so they are updated here rather
         // than in the renderer. `render` holds the session by shared reference,
         // and the alternative would be a diff per frame. When nothing has been
@@ -552,6 +901,19 @@ impl Driver {
             }
             *dirty = true;
         }
+        *dirty |= pump_terminal(&mut self.terminals, session);
+    }
+
+    /// How long the event loop waits for a key before polling again.
+    ///
+    /// Shorter while a shell is running, so its output appears as it is
+    /// written rather than up to one interval later.
+    pub fn poll_interval(&self) -> Duration {
+        if !self.terminals.is_empty() {
+            TERMINAL_POLL_INTERVAL
+        } else {
+            LSP_POLL_INTERVAL
+        }
     }
 
     /// Handles an interval with no keystroke: the same poll, plus the auto-save
@@ -563,6 +925,7 @@ impl Driver {
         self.poll(session, now_ms);
         if self.remote.is_none() {
             self.check_disk(session, now_ms);
+            self.refresh_tree(session, now_ms);
         }
         let Some(at) = self.edited_at else {
             return Ok(());
@@ -595,6 +958,40 @@ impl Driver {
             .then(|| crate::clipboard::osc52(&text))
     }
 
+    /// Reads the tree's shown directories again, at most once per
+    /// [`TREE_REFRESH_INTERVAL_MS`], so files other programs create, rename
+    /// or delete appear without a file watcher.
+    ///
+    /// Local only: a remote workspace is listed whole, which is too costly to
+    /// repeat on a timer. At most [`TREE_REFRESH_LIMIT`] directories are read
+    /// per pass, so a tree with many folders open costs a bounded amount;
+    /// the next pass continues where this one stopped.
+    fn refresh_tree(&mut self, session: &mut Session, now_ms: u64) {
+        let Some(root) = self.tree_root.clone() else {
+            return;
+        };
+        if self
+            .tree_refreshed_ms
+            .is_some_and(|last| now_ms.saturating_sub(last) < TREE_REFRESH_INTERVAL_MS)
+        {
+            return;
+        }
+        self.tree_refreshed_ms = Some(now_ms);
+        let shown = session.directories_to_refresh();
+        let (batch, next) = refresh_batch(shown.len(), self.tree_refresh_from);
+        self.tree_refresh_from = next;
+        let mut changed = false;
+        for dir in batch.map(|index| shown[index].clone()) {
+            let entries = crate::files::list_dir(&root, &dir, &session.settings);
+            changed |= session.refresh_directory(&dir, entries);
+        }
+        if changed {
+            // A directory that reappeared may need reading if it is expanded.
+            let _ = fill_tree(session, &root, None);
+            self.dirty = true;
+        }
+    }
+
     /// Applies changes other programs made to the open files.
     fn check_disk(&mut self, session: &mut Session, now_ms: u64) {
         let changes = self.disk.check(session, now_ms);
@@ -623,6 +1020,7 @@ impl Driver {
 
     /// Stops the language server and the source-control worker after the loop ends.
     pub fn shutdown(&mut self) {
+        self.terminals.clear();
         self.lsp.detach();
         self.scm.shutdown();
     }
@@ -630,6 +1028,238 @@ impl Driver {
     /// Processes one keystroke. The core handles the chord, then this method
     /// handles any outcome that needs resources the core does not have.
     pub fn key(&mut self, session: &mut Session, chord: Chord, now_ms: u64) -> Result<Flow> {
+        // Recorded before the chord runs. A printable key both inserts itself
+        // and narrows an open list, and the key cannot be recovered afterwards.
+        let typed = printable(&chord);
+        let was_backspace = chord.key
+            == deco_keymap::keys::Key::Named(deco_keymap::keys::NamedKey::Backspace)
+            && !chord.modifiers.ctrl
+            && !chord.modifiers.alt
+            && !chord.modifiers.meta;
+        self.act(session, now_ms, typed, was_backspace, |session| {
+            session.handle_chord(chord, now_ms)
+        })
+    }
+
+    /// Handles a mouse event at a cell of the frame: what is under it decides
+    /// what the press, drag, release or wheel does. See [`crate::mouse`].
+    pub fn mouse(&mut self, session: &mut Session, event: Mouse, now_ms: u64) -> Result<Flow> {
+        let (width, height) = (usize::from(self.width), usize::from(self.height));
+        let under = crate::mouse::hit(
+            session,
+            width,
+            height,
+            usize::from(event.col),
+            usize::from(event.row),
+        );
+        self.dirty = true;
+        match event.action {
+            Action::Press(Button::Left) => {
+                let count = self.count_press(event, now_ms);
+                let click = Click {
+                    count,
+                    extend: event.shift,
+                };
+                self.held = Held::Nothing;
+                match under {
+                    Hit::Text { group, row, col } => {
+                        self.held = Held::Text {
+                            top: event.row - row as u16,
+                            left: event.col - col as u16,
+                        };
+                        self.act(session, now_ms, None, false, |s| {
+                            s.click_text(group, row, col, click)
+                        })
+                    }
+                    Hit::Tab { index } => {
+                        self.act(session, now_ms, None, false, |s| s.click_tab(index))
+                    }
+                    Hit::SideBar { line } => self.act(session, now_ms, None, false, |s| {
+                        s.click_side_bar(line, click)
+                    }),
+                    Hit::SideBarHeading => self.act(session, now_ms, None, false, |s| {
+                        s.run("workbench.action.focusSideBar", None, now_ms)
+                    }),
+                    Hit::Problem { index } => {
+                        self.act(session, now_ms, None, false, |s| s.click_problem(index))
+                    }
+                    Hit::Terminal { row, col } => {
+                        let (top, left) = (event.row - row as u16, event.col - col as u16);
+                        if program_wants_mouse(session, event) {
+                            self.held = Held::Program { top, left };
+                            return self.report_to_program(session, event, row, col, now_ms);
+                        }
+                        self.held = Held::Terminal { top, left };
+                        self.act(session, now_ms, None, false, |s| s.press_terminal(row, col))
+                    }
+                    Hit::Panel => self.act(session, now_ms, None, false, Session::click_panel),
+                    Hit::Prompt { row } => self.act(session, now_ms, None, false, |s| {
+                        s.click_prompt(row, now_ms)
+                    }),
+                    Hit::Other => Ok(Flow::Continue),
+                }
+            }
+            Action::Drag(Button::Left) => match self.held {
+                Held::Text { top, left } => {
+                    let row = event.row as isize - top as isize;
+                    let col = usize::from(event.col.saturating_sub(left));
+                    self.act(session, now_ms, None, false, |s| s.drag_text(row, col))
+                }
+                Held::Terminal { top, left } => {
+                    let (row, col) = (
+                        event.row.saturating_sub(top),
+                        event.col.saturating_sub(left),
+                    );
+                    self.act(session, now_ms, None, false, |s| {
+                        s.drag_terminal(usize::from(row), usize::from(col))
+                    })
+                }
+                Held::Program { top, left } => {
+                    let (row, col) = (
+                        event.row.saturating_sub(top),
+                        event.col.saturating_sub(left),
+                    );
+                    self.report_to_program(
+                        session,
+                        event,
+                        usize::from(row),
+                        usize::from(col),
+                        now_ms,
+                    )
+                }
+                Held::Nothing => Ok(Flow::Continue),
+            },
+            Action::Release(_) => {
+                session.release_mouse();
+                let held = std::mem::replace(&mut self.held, Held::Nothing);
+                if let Held::Program { top, left } = held {
+                    let (row, col) = (
+                        event.row.saturating_sub(top),
+                        event.col.saturating_sub(left),
+                    );
+                    return self.report_to_program(
+                        session,
+                        event,
+                        usize::from(row),
+                        usize::from(col),
+                        now_ms,
+                    );
+                }
+                Ok(Flow::Continue)
+            }
+            Action::ScrollUp | Action::ScrollDown => {
+                let rows = if event.action == Action::ScrollUp {
+                    -WHEEL_ROWS
+                } else {
+                    WHEEL_ROWS
+                };
+                match under {
+                    Hit::Text { group, .. } => {
+                        session.scroll_text(group, rows);
+                    }
+                    Hit::SideBar { .. } | Hit::SideBarHeading
+                        if crate::mouse::tree_showing(session) =>
+                    {
+                        session.scroll_side_bar(rows);
+                    }
+                    Hit::Terminal { row, col } if program_wants_mouse(session, event) => {
+                        return self.report_to_program(session, event, row, col, now_ms);
+                    }
+                    Hit::Terminal { .. } => {
+                        session.scroll_terminal(rows);
+                    }
+                    _ => {}
+                }
+                Ok(Flow::Continue)
+            }
+            // Other buttons and bare moves matter only to a program that
+            // asked for them.
+            Action::Press(_) | Action::Drag(_) | Action::Move => match under {
+                Hit::Terminal { row, col } if program_wants_mouse(session, event) => {
+                    // Held, so the release reaches the program too.
+                    if matches!(event.action, Action::Press(_)) {
+                        self.held = Held::Program {
+                            top: event.row - row as u16,
+                            left: event.col - col as u16,
+                        };
+                    }
+                    self.report_to_program(session, event, row, col, now_ms)
+                }
+                _ => {
+                    self.dirty = false;
+                    Ok(Flow::Continue)
+                }
+            },
+        }
+    }
+
+    /// How many quick presses on one cell this press ends: 1, 2 or 3.
+    fn count_press(&mut self, event: Mouse, now_ms: u64) -> u8 {
+        let cell = (event.col, event.row);
+        let count = match self.last_press {
+            Some((at, when, count))
+                if at == cell && now_ms.saturating_sub(when) <= MULTI_CLICK_MS =>
+            {
+                count % 3 + 1
+            }
+            _ => 1,
+        };
+        self.last_press = Some((cell, now_ms, count));
+        count
+    }
+
+    /// Sends `event` to the program in the shown terminal, at `row` and `col`
+    /// of its screen, in the encoding it asked for.
+    fn report_to_program(
+        &mut self,
+        session: &mut Session,
+        event: Mouse,
+        row: usize,
+        col: usize,
+        now_ms: u64,
+    ) -> Result<Flow> {
+        use deco_term::input::{MouseAction, MouseButton};
+        let button = |button: Button| match button {
+            Button::Left => MouseButton::Left,
+            Button::Middle => MouseButton::Middle,
+            Button::Right => MouseButton::Right,
+        };
+        let action = match event.action {
+            Action::Press(b) => MouseAction::Press(button(b)),
+            Action::Release(b) => MouseAction::Release(button(b)),
+            Action::Drag(b) => MouseAction::Drag(button(b)),
+            Action::Move => MouseAction::Move,
+            Action::ScrollUp => MouseAction::WheelUp,
+            Action::ScrollDown => MouseAction::WheelDown,
+        };
+        let Some(modes) = session.terminal().map(|terminal| terminal.screen().modes()) else {
+            return Ok(Flow::Continue);
+        };
+        let report = deco_term::input::MouseReport {
+            action,
+            col,
+            row,
+            shift: event.shift,
+            alt: event.alt,
+            ctrl: event.ctrl,
+        };
+        match deco_term::input::encode_mouse(&report, modes) {
+            Some(bytes) => self.act(session, now_ms, None, false, |s| s.send_to_terminal(&bytes)),
+            None => Ok(Flow::Continue),
+        }
+    }
+
+    /// Runs `run` on the session, then does what its outcome needs that the
+    /// core cannot: files, language servers, Git, terminals. Shared by keys
+    /// and the mouse, so a click that opens a file does what `enter` does.
+    fn act(
+        &mut self,
+        session: &mut Session,
+        now_ms: u64,
+        typed: Option<char>,
+        was_backspace: bool,
+        run: impl FnOnce(&mut Session) -> Outcome,
+    ) -> Result<Flow> {
         let Self {
             lsp,
             hosts,
@@ -643,12 +1273,11 @@ impl Driver {
             tree_root,
             scm,
             disk,
+            terminals,
+            terminal_at,
             ..
         } = self;
         *dirty = true;
-        // Recorded before the chord runs. A printable key both inserts itself
-        // and narrows an open list, and the key cannot be recovered afterwards.
-        let typed = printable(&chord);
         // Recorded to detect a tab switch. The chord may show a different
         // document, and the language server must be told which file is active.
         let path_before = session.document.path.clone();
@@ -657,13 +1286,26 @@ impl Driver {
         // changing the document, and a different language uses a different
         // server.
         let language_before = session.document.language().map(str::to_owned);
-        let was_backspace = chord.key
-            == deco_keymap::keys::Key::Named(deco_keymap::keys::NamedKey::Backspace)
-            && !chord.modifiers.ctrl
-            && !chord.modifiers.alt
-            && !chord.modifiers.meta;
 
-        match session.handle_chord(chord, now_ms) {
+        let outcome = run(session);
+        // A key typed into the terminal is not an edit of the document, so
+        // none of the handling below applies to it.
+        if outcome == Outcome::TerminalInput {
+            pump_terminal(terminals, session);
+            return Ok(Flow::Continue);
+        }
+        match outcome {
+            Outcome::StartTerminal { id, cols, rows } => {
+                let root = tree_root.clone().or_else(|| cwd.clone());
+                start_terminal(
+                    session,
+                    terminals,
+                    terminal_at,
+                    root.as_deref(),
+                    (id, cols, rows),
+                );
+            }
+            Outcome::KillTerminal(id) => terminals.retain(|shell| shell.id != id),
             Outcome::Quit => return Ok(Flow::Quit),
             Outcome::Save => {
                 if save(session, remote.as_mut(), disk, true)? {
@@ -705,7 +1347,9 @@ impl Driver {
                     Some(client) => client
                         .write(&target.display().to_string(), &session.save_contents())
                         .map_err(|error| format!("{}: {error}", target.display())),
-                    None => write_file(&target, &session.save_contents()),
+                    None => {
+                        write_file(&target, &session.save_contents(), session.document.encoding)
+                    }
                 };
                 match written {
                     Ok(()) => {
@@ -740,7 +1384,16 @@ impl Driver {
                     Some(client) => client
                         .read(&target.display().to_string())
                         .map_err(|error| std::io::Error::other(error.to_string())),
-                    None => std::fs::read_to_string(target),
+                    // In the encoding the document has, unless the file now
+                    // starts with a byte order mark that says otherwise.
+                    None => crate::text_file::read(
+                        target,
+                        session.encoding_of(target).unwrap_or_default(),
+                    )
+                    .map(|(text, encoding)| {
+                        session.set_encoding_of(target, encoding);
+                        text
+                    }),
                 });
                 match read {
                     Some(Ok(text)) => {
@@ -760,6 +1413,47 @@ impl Driver {
                             Some(format!("could not read {}: {error}", path.display()));
                     }
                     None => {}
+                }
+            }
+            // A remote server sends and receives text, which it reads and
+            // writes as UTF-8, so an encoding cannot be chosen there.
+            Outcome::ReopenWithEncoding(_) | Outcome::SaveWithEncoding(_) if remote.is_some() => {
+                session.status = Some(
+                    "a remote session reads and writes files as UTF-8; the encoding cannot be changed"
+                        .to_owned(),
+                );
+            }
+            Outcome::ReopenWithEncoding(encoding) => {
+                // The session sends this only for a clean document with a path.
+                if let Some(target) = session.document.path.clone() {
+                    match crate::text_file::read_as(&target, encoding) {
+                        Ok((text, read_in)) => {
+                            disk.remember(&target);
+                            session.set_encoding_of(&target, read_in);
+                            session.revert_to(&text);
+                            session.status = Some(format!(
+                                "Reopened {} as {}",
+                                target.display(),
+                                read_in.label()
+                            ));
+                            lsp.changed(session);
+                        }
+                        Err(error) => {
+                            session.status =
+                                Some(format!("could not reopen {}: {error}", target.display()));
+                        }
+                    }
+                }
+            }
+            Outcome::SaveWithEncoding(encoding) => {
+                // The new encoding is the document's only once the file is in
+                // it; a refused or failed write keeps the old one.
+                let before = session.document.encoding;
+                session.document.encoding = encoding;
+                if save(session, None, disk, true)? {
+                    lsp.saved(session);
+                } else {
+                    session.document.encoding = before;
                 }
             }
             // The user chose a remembered permission to forget. The decision is
@@ -913,14 +1607,14 @@ impl Driver {
                 // without a question. Saving that file on its own asks.
                 let outcome = match remote {
                     Some(_) => session.save_all(write_file),
-                    None => session.save_all(|path, contents| {
+                    None => session.save_all(|path, contents, encoding| {
                         if disk.changed_since_known(path) {
                             return Err(format!(
                                 "{}: changed on disk; save it on its own to overwrite it",
                                 path.display()
                             ));
                         }
-                        write_file(path, contents)?;
+                        write_file(path, contents, encoding)?;
                         disk.remember(path);
                         Ok(())
                     }),
@@ -953,20 +1647,14 @@ impl Driver {
                     .explorer()
                     .map(|explorer| explorer.root().to_path_buf());
                 match perform(&operation, remote.as_mut(), root.as_deref()) {
-                    Ok(()) => {
-                        // Record the current state of a rename's destination or
-                        // a newly created path. Both are undone by acting on that
-                        // path, and the stamp lets undo detect whether something
-                        // else has replaced it. This runs before
-                        // `file_operation_done`, which makes the undo entry
-                        // available.
-                        let made = match &operation {
-                            deco_editor::FileOperation::Rename { to, .. } => Some(to),
-                            deco_editor::FileOperation::CreateFile(path)
-                            | deco_editor::FileOperation::CreateFolder(path) => Some(path),
-                            _ => None,
-                        };
-                        if let Some(stamp) = made.and_then(|path| stamp_of(path)) {
+                    Ok(made) => {
+                        // Record the state of a rename's destination or a newly
+                        // created path, as the machine that holds it saw it.
+                        // Both are undone by acting on that path, and the stamp
+                        // lets undo detect whether something else has replaced
+                        // it. This runs before `file_operation_done`, which
+                        // makes the undo entry available.
+                        if let Some(stamp) = made {
                             session.stamp_last_undo(stamp);
                         }
                         session.file_operation_done(&operation);
@@ -981,14 +1669,14 @@ impl Driver {
                     }
                     Err(error) => {
                         session.file_operation_failed(&operation, &error.to_string());
-                        // Only for a delete attempted on this machine. A remote
-                        // session rejects every mutation before touching either
-                        // filesystem, and its paths are remote paths. A local
-                        // `exists` check would report every one of them as
-                        // missing and release every tab in the workspace for a
-                        // delete that never happened.
-                        if remote.is_none() {
-                            reconcile_failure(session, lsp, &operation);
+                        // The local reconciliation checks this machine's disk.
+                        // A remote session's paths are the server's, which a
+                        // local `exists` would report as missing, releasing
+                        // every tab in the workspace for a delete that may
+                        // never have happened.
+                        match remote {
+                            None => reconcile_failure(session, lsp, &operation),
+                            Some(_) => reconcile_remote_failure(session, lsp, &operation),
                         }
                     }
                 }
@@ -1005,18 +1693,32 @@ impl Driver {
                     Some(_) => target,
                     None => resolve_path(&target, path.as_deref(), home.as_deref(), cwd.as_deref()),
                 };
+                // A file already open keeps the encoding its tab has; a new
+                // one takes what it was read in.
+                let was_open = session.encoding_of(&target).is_some();
+                let mut read_encoding = deco_encoding::Encoding::default();
                 let read = match remote.as_mut() {
                     Some(client) => client
                         .read(&target.display().to_string())
                         .map_err(|error| std::io::Error::other(error.to_string())),
-                    None => std::fs::read_to_string(&target),
+                    None => crate::text_file::read(
+                        &target,
+                        crate::text_file::default_encoding(&session.settings, &target),
+                    )
+                    .map(|(text, encoding)| {
+                        read_encoding = encoding;
+                        text
+                    }),
                 };
                 match read {
                     Ok(text) => {
                         if remote.is_none() {
                             disk.remember(&target);
                         }
-                        session.open(target, &text);
+                        session.open(target.clone(), &text);
+                        if remote.is_none() && !was_open {
+                            session.set_encoding_of(&target, read_encoding);
+                        }
                         if let Some(at) = at {
                             // Clamped, because the file on disk may have
                             // changed since it was searched.
@@ -1218,12 +1920,21 @@ fn reload_after_checkout(
         let read = match remote.as_deref_mut() {
             Some(client) => client
                 .read(&path.display().to_string())
+                .map(|text| (text, None))
                 .map_err(|error| error.to_string()),
-            None => std::fs::read_to_string(&path).map_err(|error| error.to_string()),
+            None => crate::text_file::read(&path, session.encoding_of(&path).unwrap_or_default())
+                .map(|(text, encoding)| (text, Some(encoding)))
+                .map_err(|error| error.to_string()),
         };
         match read {
-            Ok(text) => {
-                session.reload_open(&path, &text);
+            Ok((text, encoding)) => {
+                // The file is now what was read, byte order mark included,
+                // so its next save uses the encoding it was read in.
+                if session.reload_open(&path, &text) {
+                    if let Some(encoding) = encoding {
+                        session.set_encoding_of(&path, encoding);
+                    }
+                }
             }
             Err(_) => detached += session.detach_tabs_under(&path),
         }
@@ -1317,30 +2028,55 @@ fn printable(chord: &deco_keymap::keys::Chord) -> Option<char> {
 /// cost.
 const LSP_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// How often the file tree's shown directories are read again. Two seconds,
+/// twice the open-file check: a listing costs more than a `stat`, and a new
+/// file in the tree is less urgent than a changed one in the editor.
+const TREE_REFRESH_INTERVAL_MS: u64 = 2000;
+
+/// The most directories one tree refresh reads.
+const TREE_REFRESH_LIMIT: usize = 64;
+
+/// The indices of the shown directories one refresh pass reads, starting at
+/// `from` and wrapping, and where the next pass starts.
+///
+/// At most [`TREE_REFRESH_LIMIT`]. With fewer shown, every pass reads all of
+/// them; with more, each directory is read once every few passes.
+fn refresh_batch(shown: usize, from: usize) -> (impl Iterator<Item = usize>, usize) {
+    if shown <= TREE_REFRESH_LIMIT {
+        return (Box::new(0..shown) as Box<dyn Iterator<Item = usize>>, 0);
+    }
+    let start = from % shown;
+    let batch = (0..TREE_REFRESH_LIMIT).map(move |offset| (start + offset) % shown);
+    (Box::new(batch), (start + TREE_REFRESH_LIMIT) % shown)
+}
+
+/// The interval while a shell is running in the panel.
+const TERMINAL_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
 /// Carries out one of the tree's file operations.
 ///
 /// The core has already validated the operation: the name is valid, the path is
 /// inside the workspace, and nothing in the listing conflicts. The remaining
 /// failures cannot be predicted by checks, such as permissions, a full disk, or
-/// another program changing the file first.
+/// another program changing the file first. [`deco_remote::file_ops`] repeats
+/// the checks at the moment of the change, on this machine or, in a remote
+/// session, on the server's.
 ///
-/// A new file uses `create_new` rather than `File::create`, so a file that
-/// appeared after the check is not silently truncated. This race is why the
-/// frontend checks again rather than trusting the tree's listing.
+/// Returns the stamp of what the operation made, for its undo to check.
 fn perform(
     operation: &deco_editor::FileOperation,
     remote: Option<&mut deco_remote::Client>,
     root: Option<&Path>,
-) -> io::Result<()> {
-    use deco_editor::FileOperation;
+) -> io::Result<Option<deco_editor::files::Stamp>> {
+    let change = change_of(operation);
 
-    if remote.is_some() {
-        // The protocol supports read, write and list, but not create, rename or
-        // delete. Reject the operation explicitly. Performing it locally would
-        // change a file on this machine and report success for the remote one.
-        return Err(io::Error::other(
-            "changing files over a remote connection is not implemented yet",
-        ));
+    // On the remote, the server makes the same checks on its own disk and
+    // confines every path to the directory it serves, links included.
+    if let Some(client) = remote {
+        return client
+            .change(&change)
+            .map(|stamp| stamp.map(editor_stamp))
+            .map_err(|error| io::Error::other(error.to_string()));
     }
 
     // The session checked that the path is inside the workspace, but without a
@@ -1351,139 +2087,54 @@ fn perform(
     if let Some(root) = root {
         inside_after_links(root, operation.parent().unwrap_or(Path::new("")))?;
     }
+    deco_remote::file_ops::apply(&change).map(|stamp| stamp.map(editor_stamp))
+}
 
+/// The tree's operation as [`deco_remote::file_ops`] carries it out, on
+/// either machine.
+fn change_of(operation: &deco_editor::FileOperation) -> deco_remote::file_ops::Change {
+    use deco_editor::FileOperation;
+    use deco_remote::file_ops::Change;
+    let stamp = |stamp: &Option<deco_editor::files::Stamp>| {
+        stamp.as_ref().map(|stamp| deco_remote::file_ops::Stamp {
+            len: stamp.len,
+            modified: stamp.modified,
+        })
+    };
     match operation {
-        FileOperation::CreateFile(path) => std::fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map(drop),
-        FileOperation::CreateFolder(path) => std::fs::create_dir(path),
+        FileOperation::CreateFile(path) => Change::CreateFile { path: path.clone() },
+        FileOperation::CreateFolder(path) => Change::CreateFolder { path: path.clone() },
         FileOperation::Rename {
             from,
             to,
             expect,
             directory,
-        } => {
-            // Check against the kind the tree was showing, not the kind on disk
-            // now. Otherwise a directory replaced by a file since it was read
-            // would be moved as a directory, and every tab below the old path
-            // would be retargeted onto a regular file. Delete has the same
-            // protection.
-            match std::fs::symlink_metadata(from) {
-                Ok(meta) if meta.is_dir() == *directory => {}
-                Ok(_) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        format!(
-                            "{} is not the {} the tree was showing any more",
-                            from.display(),
-                            if *directory { "folder" } else { "file" }
-                        ),
-                    ))
-                }
-                Err(error) => return Err(error),
-            }
-            // An undo carries the file's stamp from when it was moved. If the
-            // stamp no longer matches, something replaced the file. Moving it
-            // back would move a different file and point the buffer at it, so
-            // the next save would overwrite its contents.
-            if let Some(expected) = expect {
-                match stamp_of(from) {
-                    Some(now) if &now == expected => {}
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!(
-                                "{} is not the file that was renamed any more",
-                                from.display()
-                            ),
-                        ))
-                    }
-                }
-            }
-            // `rename` would overwrite an existing `to` on Unix. The tree already
-            // rejected that, but the destination can appear between its listing
-            // and this call, so check again to avoid silently replacing a file.
-            //
-            // A case-only rename is exempt. On the case-insensitive filesystems
-            // that macOS and Windows usually use, `Foo.rs` and `foo.rs` are the
-            // same file, so this check would find the source itself and reject
-            // every change of capitalisation. Canonicalising both paths
-            // distinguishes the same file from a different file in the way.
-            //
-            // `symlink_metadata` is used rather than `exists`, which follows
-            // links. A dangling symlink at the destination returns `false` from
-            // `exists` and would be silently replaced. The tree does not show
-            // such links either, because `list_dir` reports only real files and
-            // directories, so this case occurs even without a race.
-            if std::fs::symlink_metadata(to).is_ok() && !same_file(from, to) {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("{} already exists", to.display()),
-                ));
-            }
-            std::fs::rename(from, to)
-        }
-        // Dispatched on what the tree was showing when the user confirmed, not
-        // on what is on disk now. The tree has no watcher. If a file has since
-        // been replaced by a directory, checking the disk would find a directory
-        // and delete it recursively after the user confirmed deleting a file.
-        // `remove_file` on a directory fails, which is the intended result.
-        FileOperation::Delete {
-            path,
-            directory: true,
-        } => std::fs::remove_dir_all(path),
-        FileOperation::Delete {
-            path,
-            directory: false,
-        } => std::fs::remove_file(path),
-        // Undoing a create. `remove_dir` is used rather than `remove_dir_all`
-        // because it fails on a non-empty directory. The operating system
-        // enforces this, so there is no race with a separate check.
+        } => Change::Rename {
+            from: from.clone(),
+            to: to.clone(),
+            expect: stamp(expect),
+            directory: *directory,
+        },
+        FileOperation::Delete { path, directory } => Change::Delete {
+            path: path.clone(),
+            directory: *directory,
+        },
         FileOperation::DeleteIfEmpty {
             path,
             directory,
             expect,
-        } => {
-            // Being empty does not identify the entry. Another program can
-            // remove what was created and leave a different empty file or
-            // directory in its place, and undoing the create would delete it.
-            if let Some(expected) = expect {
-                match stamp_of(path) {
-                    Some(now) if &now == expected => {}
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AlreadyExists,
-                            format!("{} is not what was created any more", path.display()),
-                        ))
-                    }
-                }
-            }
-            if *directory {
-                std::fs::remove_dir(path).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        format!("{} is no longer empty", path.display()),
-                    )
-                })
-            } else {
-                // A file must be checked explicitly because there is no
-                // "unlink if empty". Data written between this check and the
-                // unlink is lost. This window is accepted, because refusing
-                // instead would mean a create could never be undone on a
-                // filesystem shared with other programs.
-                match std::fs::metadata(path) {
-                    Ok(meta) if meta.len() > 0 => Err(io::Error::other(format!(
-                        "{} has been written to since it was created — delete it \
-                         yourself if that is what you meant",
-                        path.display()
-                    ))),
-                    Ok(_) => std::fs::remove_file(path),
-                    Err(error) => Err(error),
-                }
-            }
-        }
+        } => Change::DeleteIfEmpty {
+            path: path.clone(),
+            directory: *directory,
+            expect: stamp(expect),
+        },
+    }
+}
+
+fn editor_stamp(stamp: deco_remote::file_ops::Stamp) -> deco_editor::files::Stamp {
+    deco_editor::files::Stamp {
+        len: stamp.len,
+        modified: stamp.modified,
     }
 }
 
@@ -1529,6 +2180,35 @@ fn reconcile_failure(session: &mut Session, lsp: &mut Lsp, operation: &deco_edit
     }
 
     reconcile_failed_delete(session, lsp, operation);
+}
+
+/// Resynchronises the tree after a mutation on the remote reported failure.
+///
+/// The tree's listings of the affected directories are read again through
+/// the connection. Which entries a failed recursive delete removed is not
+/// known here, so the tree's undo history, which may refer to them, is
+/// dropped; tabs stay attached, and a save writes the file again.
+fn reconcile_remote_failure(
+    session: &mut Session,
+    lsp: &mut Lsp,
+    operation: &deco_editor::FileOperation,
+) {
+    use deco_editor::FileOperation;
+    if let Some(parent) = operation.parent() {
+        session.invalidate_directory(parent);
+    }
+    match operation {
+        FileOperation::Rename { from, .. } => session.invalidate_subtree(from),
+        FileOperation::Delete { path, directory } => {
+            session.invalidate_subtree(path);
+            if *directory {
+                session.clear_file_undo();
+            }
+        }
+        FileOperation::DeleteIfEmpty { path, .. } => session.invalidate_subtree(path),
+        FileOperation::CreateFile(_) | FileOperation::CreateFolder(_) => {}
+    }
+    lsp.close_deleted(session);
 }
 
 /// Resynchronises the tree and the tabs after a delete reported failure.
@@ -1623,30 +2303,6 @@ fn inside_after_links(root: &Path, dir: &Path) -> io::Result<()> {
     ))
 }
 
-/// The size and modification time of the file at `path`, or `None` if it cannot
-/// be read.
-fn stamp_of(path: &Path) -> Option<deco_editor::files::Stamp> {
-    let meta = std::fs::symlink_metadata(path).ok()?;
-    Some(deco_editor::files::Stamp {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-    })
-}
-
-/// Whether two paths name the same file on disk.
-///
-/// Compares canonical paths rather than strings, so a case-only rename on a
-/// case-insensitive filesystem is recognised as the same file. A path that
-/// cannot be canonicalised is treated as a different file. The caller only asks
-/// when `to` exists, so a failure here means something changed and rejecting
-/// the rename is the safe result.
-fn same_file(a: &Path, b: &Path) -> bool {
-    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        (Ok(a), Ok(b)) => a == b,
-        _ => false,
-    }
-}
-
 /// Answers every directory listing the file tree is waiting on.
 ///
 /// A loop rather than one listing, because the tree requests one at a time and
@@ -1665,11 +2321,20 @@ fn fill_tree(
             return Ok(());
         };
         let entries = match remote.as_mut() {
-            // The protocol only lists the whole workspace, so a directory's
-            // contents are derived from that listing. This is less efficient
-            // than a per-directory call, but no worse than `ctrl+p`, which
-            // requests the same list on every press. A `list_dir` method would
-            // improve this and requires a protocol change.
+            // One directory at a time, with each entry's kind, so an empty
+            // folder, which a file listing cannot show, is in the tree.
+            Some(client) if client.serves("fs.dir") => {
+                match client.read_directory(&dir.display().to_string()) {
+                    Ok(listed) => crate::files::remote_dir(root, &dir, &listed, &session.settings),
+                    Err(error) => {
+                        session.status = Some(format!("could not list the remote: {error}"));
+                        Vec::new()
+                    }
+                }
+            }
+            // An older server lists only the whole workspace, so a
+            // directory's contents are derived from that listing, without
+            // the empty folders it cannot show.
             Some(client) => match client.list() {
                 Ok(files) => remote_children(&files, root, &dir),
                 Err(error) => {
@@ -1818,8 +2483,13 @@ fn load_theme(
 }
 
 /// Writes `contents` to `path`, describing the failure in a form fit to show.
-fn write_file(path: &Path, contents: &str) -> std::result::Result<(), String> {
-    std::fs::write(path, contents).map_err(|error| format!("{}: {error}", path.display()))
+fn write_file(
+    path: &Path,
+    contents: &str,
+    encoding: deco_encoding::Encoding,
+) -> std::result::Result<(), String> {
+    crate::text_file::write(path, contents, encoding)
+        .map_err(|error| format!("{}: {error}", path.display()))
 }
 
 /// Writes the open document to disk.
@@ -1884,8 +2554,17 @@ fn save(
         ));
         return Ok(false);
     }
-    std::fs::write(&path, session.save_contents())
-        .with_context(|| format!("could not write {}", path.display()))?;
+    // An encoding that cannot hold the text is reported rather than fatal:
+    // nothing was written, and the text is still in the editor.
+    if let Err(error) =
+        crate::text_file::write(&path, &session.save_contents(), session.document.encoding)
+    {
+        if error.kind() == std::io::ErrorKind::InvalidData {
+            session.status = Some(format!("{}: {error}", path.display()));
+            return Ok(false);
+        }
+        return Err(error).with_context(|| format!("could not write {}", path.display()));
+    }
     disk.remember(&path);
     session.mark_saved();
     session.status = Some(format!("Saved {}", path.display()));
@@ -1897,12 +2576,53 @@ mod tests {
     use super::*;
     use deco_theme::Rgba;
 
+    /// The guard's drop and the panic hook both give the terminal back; the
+    /// record says what to give back, and only the first to read it does.
+    #[test]
+    fn what_was_taken_is_given_back_once() {
+        TAKEN.store(SCREEN_AND_MOUSE, Ordering::SeqCst);
+        assert_eq!(take_record(), Some(true), "the screen and the mouse");
+        assert_eq!(take_record(), None, "already given back");
+
+        TAKEN.store(SCREEN, Ordering::SeqCst);
+        assert_eq!(take_record(), Some(false), "the screen alone");
+        assert_eq!(take_record(), None);
+    }
+
+    /// The size and modification time of the file at `path`, as an undo
+    /// records it.
+    fn stamp_of(path: &Path) -> Option<deco_editor::files::Stamp> {
+        deco_remote::file_ops::Stamp::of(path).map(editor_stamp)
+    }
+
     /// A scratch directory of this test's own.
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("deco-perform-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("a scratch directory");
         dir
+    }
+
+    #[test]
+    fn a_tree_refresh_reads_everything_shown_over_successive_passes() {
+        let (batch, next) = refresh_batch(3, 0);
+        assert_eq!(batch.collect::<Vec<_>>(), [0, 1, 2]);
+        assert_eq!(next, 0);
+
+        let shown = TREE_REFRESH_LIMIT + 10;
+        let mut from = 0;
+        let mut seen = vec![0usize; shown];
+        for _ in 0..2 {
+            let (batch, next) = refresh_batch(shown, from);
+            for index in batch {
+                seen[index] += 1;
+            }
+            from = next;
+        }
+        assert!(seen.iter().all(|&count| count >= 1), "{seen:?}");
+        // A list that shrank since the last pass still starts inside it.
+        let (batch, _) = refresh_batch(shown, shown * 3 + 5);
+        assert!(batch.into_iter().all(|index| index < shown));
     }
 
     #[test]
@@ -2795,6 +3515,7 @@ mod tests {
                     text: "hi".to_owned(),
                     fg: Rgba::WHITE,
                     bg: Rgba::BLACK,
+                    italic: false,
                 }],
             }],
             cursor: Some((3, 0)),
@@ -2819,6 +3540,7 @@ mod tests {
                     text: "\u{1b}]52;c;aGVsbG8=\u{7}\u{1b}[31m".to_owned(),
                     fg: Rgba::WHITE,
                     bg: Rgba::BLACK,
+                    italic: false,
                 }],
             }],
             cursor: None,

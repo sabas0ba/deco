@@ -167,9 +167,19 @@ pub const DEFAULT_KEYBINDINGS_JSONC: &str = r#"[
     { "key": "end",          "command": "list.focusLast",   "when": "sideBarFocus" },
     { "key": "enter",        "command": "list.select",      "when": "sideBarFocus" },
     { "key": "escape",       "command": "workbench.action.focusActiveEditorGroup", "when": "sideBarFocus" },
+    // The same keys in the problems view, which is a list in the panel.
+    { "key": "down",         "command": "list.focusDown",   "when": "problemFocus" },
+    { "key": "up",           "command": "list.focusUp",     "when": "problemFocus" },
+    { "key": "home",         "command": "list.focusFirst",  "when": "problemFocus" },
+    { "key": "end",          "command": "list.focusLast",   "when": "problemFocus" },
+    { "key": "enter",        "command": "list.select",      "when": "problemFocus" },
+    { "key": "escape",       "command": "workbench.action.focusActiveEditorGroup", "when": "problemFocus" },
     // Changing the files themselves. VS Code's identifiers, and its keys — `F2`
     // and `delete` mean something else in the text, which is why both are gated.
     { "key": "f2",           "command": "renameFile",           "when": "filesExplorerFocus" },
+    // Opens the selected file as a preview and leaves the keyboard in the
+    // tree. Not while a prompt is open over the tree, where a space is text.
+    { "key": "space",        "command": "filesExplorer.openFilePreserveFocus", "when": "filesExplorerFocus && !inQuickOpen" },
     // `cmd+backspace` on macOS, where the key labelled Delete reports as
     // Backspace and forward-delete is the awkward one. VS Code's explorer binds
     // the same pair.
@@ -225,6 +235,21 @@ pub const DEFAULT_KEYBINDINGS_JSONC: &str = r#"[
     { "key": "ctrl+b",       "mac": "cmd+b",       "command": "workbench.action.toggleSidebarVisibility" },
     { "key": "ctrl+j",       "mac": "cmd+j",       "command": "workbench.action.togglePanel" },
     { "key": "ctrl+`",       "command": "workbench.action.terminal.toggleTerminal" },
+    { "key": "ctrl+k enter", "mac": "cmd+k enter", "command": "workbench.action.keepEditor" },
+    { "key": "ctrl+shift+m", "mac": "cmd+shift+m", "command": "workbench.actions.view.problems" },
+
+    // ---- Terminal -------------------------------------------------------
+    // Only these keys and the rest of `SKIP_SHELL` in deco-editor stay with
+    // the editor while the terminal has the keyboard.
+    { "key": "shift+pageup",   "mac": "cmd+pageup",   "command": "workbench.action.terminal.scrollUpPage",   "when": "terminalFocus && !terminalAltBufferActive" },
+    { "key": "shift+pagedown", "mac": "cmd+pagedown", "command": "workbench.action.terminal.scrollDownPage", "when": "terminalFocus && !terminalAltBufferActive" },
+    { "key": "ctrl+home",      "mac": "cmd+home",     "command": "workbench.action.terminal.scrollToTop",    "when": "terminalFocus && !terminalAltBufferActive" },
+    { "key": "ctrl+end",       "mac": "cmd+end",      "command": "workbench.action.terminal.scrollToBottom", "when": "terminalFocus && !terminalAltBufferActive" },
+    { "key": "ctrl+shift+v",   "mac": "cmd+v",        "command": "workbench.action.terminal.paste",          "when": "terminalFocus" },
+    { "key": "ctrl+shift+`",                          "command": "workbench.action.terminal.new" },
+    { "key": "ctrl+shift+c",   "mac": "cmd+c",        "command": "workbench.action.terminal.copySelection",  "when": "terminalTextSelected" },
+    { "key": "ctrl+pagedown",  "mac": "cmd+shift+]",  "command": "workbench.action.terminal.focusNext",      "when": "terminalFocus" },
+    { "key": "ctrl+pageup",    "mac": "cmd+shift+[",  "command": "workbench.action.terminal.focusPrevious",  "when": "terminalFocus" },
     { "key": "ctrl+k z",     "mac": "cmd+k z",     "command": "workbench.action.toggleZenMode" },
     { "key": "ctrl+=",       "mac": "cmd+=",       "command": "workbench.action.zoomIn" },
     { "key": "ctrl+-",       "mac": "cmd+-",       "command": "workbench.action.zoomOut" },

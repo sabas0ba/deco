@@ -433,3 +433,152 @@ fn quitting_with_unsaved_work_does_not_throw_it_away_silently() {
         screen.dump()
     );
 }
+
+#[test]
+fn a_file_another_program_creates_appears_in_the_tree() {
+    // A command run in the terminal, or an agent beside the editor, creates
+    // files while the tree is on screen. The tree reads its shown directories
+    // again every two seconds, so the file appears without a key press, and
+    // the selection stays on the row it was on.
+    let scenario = Scenario::new("tree-refresh")
+        .file("b.txt", "b\n")
+        .file("d.txt", "d\n");
+    let mut editor = scenario.launch(&["b.txt"]);
+    editor.press("ctrl+b").press("ctrl+shift+e").press("down");
+    editor.screen().assert_shows("d.txt").assert_lacks("a.txt");
+    let selected = editor
+        .session()
+        .explorer()
+        .and_then(deco_editor::Explorer::selection)
+        .map(|row| row.name);
+    assert_eq!(selected.as_deref(), Some("d.txt"));
+
+    editor.change_on_disk("a.txt", "a\n");
+    editor.wait(2_000);
+    editor.screen().assert_shows("a.txt");
+    let selected = editor
+        .session()
+        .explorer()
+        .and_then(deco_editor::Explorer::selection)
+        .map(|row| row.name);
+    assert_eq!(selected.as_deref(), Some("d.txt"), "still on the same file");
+
+    std::fs::remove_file(editor.workspace().join("a.txt")).unwrap();
+    editor.wait(2_000);
+    editor.screen().assert_lacks("a.txt");
+}
+
+#[test]
+fn a_shift_jis_file_is_read_and_saved_in_shift_jis() {
+    // 日本 in Shift_JIS, with `files.encoding` naming it for the workspace,
+    // as a project of older Japanese sources would.
+    let scenario = Scenario::new("encoding-shift-jis")
+        .workspace_settings(r#"{ "files.encoding": "shiftjis" }"#)
+        .bytes("old.txt", &[0x93, 0xFA, 0x96, 0x7B, b'\n']);
+    let mut editor = scenario.launch(&["old.txt"]);
+    assert_eq!(editor.text(), "日本\n");
+    editor.screen().assert_status("Japanese (Shift JIS)");
+
+    editor.press("end").type_text("語").press("ctrl+s");
+    assert_eq!(
+        editor.on_disk_bytes("old.txt"),
+        [0x93, 0xFA, 0x96, 0x7B, 0x8C, 0xEA, b'\n'],
+        "written back in Shift_JIS"
+    );
+
+    // A character Shift_JIS cannot hold: refused, and the file is untouched.
+    editor.type_text("é").press("ctrl+s");
+    assert!(
+        editor
+            .status()
+            .is_some_and(|status| status.contains("cannot hold")),
+        "{:?}",
+        editor.status()
+    );
+    assert_eq!(editor.on_disk_bytes("old.txt").len(), 7);
+}
+
+#[test]
+fn a_byte_order_mark_wins_over_the_setting_and_is_kept() {
+    let scenario = Scenario::new("encoding-bom")
+        .user_settings(r#"{ "files.encoding": "shiftjis" }"#)
+        .bytes("bom.txt", b"\xEF\xBB\xBFhello\n");
+    let mut editor = scenario.launch(&["bom.txt"]);
+    assert_eq!(editor.text(), "hello\n");
+    editor.press("end").type_text("!").press("ctrl+s");
+    assert_eq!(editor.on_disk_bytes("bom.txt"), b"\xEF\xBB\xBFhello!\n");
+}
+
+#[test]
+fn a_file_that_is_not_valid_in_its_encoding_says_where_and_how_to_read_it() {
+    let scenario = Scenario::new("encoding-invalid").bytes("bad.txt", b"ok\n\xFF\n");
+    let error = scenario.startup_error(&["bad.txt"]);
+    assert!(error.contains("not valid UTF-8 at byte 3"), "{error}");
+    assert!(error.contains("files.encoding"), "{error}");
+}
+
+#[test]
+fn a_file_is_reopened_in_the_encoding_chosen_for_it() {
+    // UTF-8 for é, which a Western file would show as two characters.
+    let scenario = Scenario::new("encoding-reopen").bytes("cafe.txt", "café\n".as_bytes());
+    let mut editor = scenario.launch(&["cafe.txt"]);
+    assert_eq!(editor.text(), "café\n");
+
+    editor
+        .palette("Change File Encoding")
+        .type_text("reopen")
+        .press("enter")
+        .type_text("windows1252")
+        .press("enter");
+    assert_eq!(editor.text(), "cafÃ©\n");
+    assert!(!editor.is_dirty(), "reopening is not an edit");
+    assert_eq!(
+        editor.session().document.encoding.label(),
+        "Western (Windows 1252)"
+    );
+
+    // Back to UTF-8, which the file is really in.
+    editor
+        .palette("Change File Encoding")
+        .type_text("reopen")
+        .press("enter")
+        .type_text("utf8")
+        .press("enter");
+    assert_eq!(editor.text(), "café\n");
+    assert_eq!(editor.on_disk_bytes("cafe.txt"), "café\n".as_bytes());
+}
+
+#[test]
+fn a_file_is_saved_in_the_encoding_chosen_for_it() {
+    let scenario = Scenario::new("encoding-save-as")
+        .workspace_settings(r#"{ "files.encoding": "shiftjis" }"#)
+        .bytes("old.txt", &[0x93, 0xFA, 0x96, 0x7B, b'\n']);
+    let mut editor = scenario.launch(&["old.txt"]);
+
+    editor
+        .palette("Change File Encoding")
+        .type_text("save")
+        .press("enter")
+        .type_text("utf8")
+        .press("enter");
+    assert_eq!(editor.on_disk_bytes("old.txt"), "日本\n".as_bytes());
+    editor.screen().assert_lacks("Shift JIS");
+
+    // An encoding that cannot hold the text: nothing is written, and the
+    // document keeps the encoding the file is in.
+    editor
+        .palette("Change File Encoding")
+        .type_text("save")
+        .press("enter")
+        .type_text("1252")
+        .press("enter");
+    assert!(
+        editor
+            .status()
+            .is_some_and(|status| status.contains("cannot hold")),
+        "{:?}",
+        editor.status()
+    );
+    assert_eq!(editor.on_disk_bytes("old.txt"), "日本\n".as_bytes());
+    assert_eq!(editor.session().document.encoding.label(), "UTF-8");
+}

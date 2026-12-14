@@ -107,6 +107,10 @@ fn demos() -> Vec<Demo> {
             build: diagnostics,
         },
         Demo {
+            name: "problems",
+            build: problems,
+        },
+        Demo {
             name: "hover",
             build: hover,
         },
@@ -153,6 +157,10 @@ fn demos() -> Vec<Demo> {
         Demo {
             name: "chrome",
             build: chrome,
+        },
+        Demo {
+            name: "terminal",
+            build: terminal,
         },
         Demo {
             name: "file-tree",
@@ -279,7 +287,15 @@ struct Take {
     /// workspace can be defined in memory. Each entry is a path and the file's
     /// text.
     workspace: Vec<(String, String)>,
+    /// The scripted shell behind the terminal: each command line and what it
+    /// prints. See `Take::shell`.
+    shell: Vec<(String, String)>,
+    /// The command line typed so far in the scripted shell.
+    shell_line: String,
 }
+
+/// The scripted shell's prompt.
+const SHELL_PROMPT: &str = "\x1b[32mdemo\x1b[0m:\x1b[34m~/demo\x1b[0m$ ";
 
 /// One captured moment: what the screen showed, and what produced it.
 struct Shot {
@@ -315,6 +331,61 @@ impl Take {
             checkout_plans: Vec::new(),
             branch: "main".to_owned(),
             workspace: Vec::new(),
+            shell: Vec::new(),
+            shell_line: String::new(),
+        }
+    }
+
+    /// Scripts the shell the terminal starts: what each command line prints.
+    ///
+    /// The demonstration acts as the shell, as it acts as the filesystem and
+    /// the repository, so the frames do not depend on the machine that
+    /// generated them. Everything between the shell and the screen is the
+    /// editor's own code: the parser, the screen and the renderer.
+    fn shell(&mut self, script: &[(&str, &str)]) -> &mut Self {
+        self.shell = script
+            .iter()
+            .map(|(line, output)| ((*line).to_owned(), (*output).to_owned()))
+            .collect();
+        self
+    }
+
+    /// The frontend's part of the terminal: starting the scripted shell, and
+    /// answering what was typed into it, echoing as a terminal does.
+    fn drive_terminal(&mut self, outcome: &deco_editor::Outcome) {
+        if let deco_editor::Outcome::StartTerminal { id, cols, rows } = *outcome {
+            self.session.terminal_started(id, cols, rows);
+            self.session.terminal_output(id, SHELL_PROMPT.as_bytes());
+        }
+        // The demonstration has one terminal, the one shown.
+        let Some(id) = self.session.terminal().map(|terminal| terminal.id()) else {
+            return;
+        };
+        let input = self.session.take_terminal_input(id);
+        let mut output = String::new();
+        for byte in input {
+            match byte {
+                b'\r' => {
+                    let line = std::mem::take(&mut self.shell_line);
+                    let printed = self
+                        .shell
+                        .iter()
+                        .find(|(command, _)| *command == line)
+                        .map(|(_, printed)| printed.replace('\n', "\r\n"))
+                        .unwrap_or_else(|| panic!("the scripted shell has no `{line}`"));
+                    output.push_str("\r\n");
+                    output.push_str(&printed);
+                    output.push_str(SHELL_PROMPT);
+                }
+                0x20..=0x7e => {
+                    self.shell_line.push(char::from(byte));
+                    output.push(char::from(byte));
+                }
+                _ => {}
+            }
+        }
+        if !output.is_empty() {
+            self.session.terminal_output(id, output.as_bytes());
         }
     }
 
@@ -361,6 +432,7 @@ impl Take {
             let outcome = self
                 .session
                 .handle_chord(chord, self.shots.len() as u64 * 10_000);
+            self.drive_terminal(&outcome);
             // The frontend's part of a file operation. The session decides what
             // should happen to a file, and the demonstration acts as the
             // filesystem by applying it to the in-memory workspace. Without
@@ -730,8 +802,10 @@ impl Take {
             key: deco_keymap::keys::Key::Char(c),
             modifiers: Default::default(),
         };
-        self.session
+        let outcome = self
+            .session
             .handle_chord(chord, self.shots.len() as u64 * 10_000);
+        self.drive_terminal(&outcome);
     }
 
     /// Keeps the text area's height right when a bar opens or closes.
@@ -886,6 +960,40 @@ fn diagnostics() -> String {
         .press_and_hold(&["f8"], 4)
         .press_and_hold(&["f8"], 4)
         .press_and_hold(&["f8"], 4);
+    take.finish()
+}
+
+fn problems() -> String {
+    const PARSE: &str = "pub fn tokens(src: &str) -> Vec<&str> {\n    src.split_whitespace().collect()\n}\n\npub fn count(src: &str) -> usize {\n    tokens(src).len() as u32\n}\n";
+    let mut take = Take::new("main.rs", SAMPLE);
+    take.workspace(&[("main.rs", SAMPLE), ("parse.rs", PARSE)]);
+    // Injected, as in the diagnostics demonstration. The second file is not
+    // open: a server reports on every file it checks, and the view lists them.
+    take.session.set_diagnostics(vec![Diagnostic {
+        range: Range::new(Position::new(2, 8), Position::new(2, 13)),
+        severity: Severity::Warning,
+        code: Some("unused_variables".to_owned()),
+        source: Some("rustc".to_owned()),
+        message: "unused variable: `count`".to_owned(),
+    }]);
+    take.session.set_file_diagnostics(
+        PathBuf::from("/demo/parse.rs"),
+        vec![Diagnostic {
+            range: Range::new(Position::new(5, 4), Position::new(5, 28)),
+            severity: Severity::Error,
+            code: Some("E0308".to_owned()),
+            source: Some("rustc".to_owned()),
+            message: "mismatched types: expected `usize`, found `u32`".to_owned(),
+        }],
+    );
+    take.at(0, 0)
+        .capture(
+            "a server has reported on two files, one of them not open",
+            3,
+        )
+        .press_and_hold(&["ctrl+shift+m"], 5)
+        .press_and_hold(&["down"], 3)
+        .press_and_hold(&["enter"], 6);
     take.finish()
 }
 
@@ -1262,6 +1370,40 @@ fn chrome() -> String {
     take.finish()
 }
 
+fn terminal() -> String {
+    let mut take = Take::new("main.rs", SAMPLE);
+    take.shell(&[
+        (
+            "cargo test",
+            "\x1b[1;32m   Compiling\x1b[0m demo v0.1.0 (/demo)\n\
+             \x1b[1;32m    Finished\x1b[0m `test` profile in 0.42s\n\
+             \x1b[1;32m     Running\x1b[0m unittests src/main.rs\n\n\
+             running 2 tests\n\
+             test greets ... \x1b[32mok\x1b[0m\n\
+             test parses ... \x1b[32mok\x1b[0m\n\n\
+             test result: \x1b[32mok\x1b[0m. 2 passed; 0 failed\n",
+        ),
+        (
+            "ls",
+            "Cargo.toml  \x1b[1;34msrc\x1b[0m  \x1b[1;34mtarget\x1b[0m\n",
+        ),
+    ]);
+    take.at(1, 8).capture("the editor has the whole window", 3);
+
+    // The panel opens with a shell in it, and the shell has the keyboard.
+    take.press_and_hold(&["ctrl+`"], 4);
+    take.type_text("cargo test");
+    take.press_and_hold(&["enter"], 7);
+    take.type_text("ls");
+    take.press_and_hold(&["enter"], 5);
+
+    // The same key takes the keyboard back to the text and hides the panel;
+    // the shell keeps running and comes back as it was.
+    take.press_and_hold(&["ctrl+`"], 4);
+    take.press_and_hold(&["ctrl+`"], 5);
+    take.finish()
+}
+
 fn file_tree() -> String {
     let mut take = Take::new("main.rs", SAMPLE);
     take.workspace(&[
@@ -1590,7 +1732,8 @@ fn save_all() -> String {
     // the loop and the report, and only the write is the frontend's. Here the
     // write succeeds without touching a disk, using the same closure as the
     // tests.
-    if let deco_editor::commands::Outcome::Message(report) = take.session.save_all(|_, _| Ok(())) {
+    if let deco_editor::commands::Outcome::Message(report) = take.session.save_all(|_, _, _| Ok(()))
+    {
         take.session.status = Some(report);
     }
     take.resize_for_chrome();
@@ -2270,10 +2413,15 @@ fn frame_body(out: &mut String, frame: &Frame, bg: Rgba) {
                 continue;
             }
             out.push_str(&format!(
-                "<text x=\"{x:.1}\" y=\"{:.1}\" font-size=\"{FONT:.0}px\" fill=\"{}\" \
+                "<text x=\"{x:.1}\" y=\"{:.1}\" font-size=\"{FONT:.0}px\" fill=\"{}\"{} \
                  textLength=\"{:.1}\" lengthAdjust=\"spacingAndGlyphs\">{}</text>\n",
                 top + LINE - 5.0,
                 hex(span.fg),
+                if span.italic {
+                    " font-style=\"italic\""
+                } else {
+                    ""
+                },
                 cells as f32 * CELL,
                 escape(&span.text)
             ));
@@ -2421,6 +2569,7 @@ mod tests {
                         text: "ab".to_owned(),
                         fg: Rgba::WHITE,
                         bg: Rgba::BLACK,
+                        italic: false,
                     }],
                 }],
                 cursor: None,
@@ -2445,6 +2594,7 @@ mod tests {
                         text: "ab".to_owned(),
                         fg: Rgba::WHITE,
                         bg: Rgba::rgb(1, 2, 3),
+                        italic: false,
                     }],
                 }],
                 cursor: None,
@@ -2466,6 +2616,7 @@ mod tests {
                         text: "    ".to_owned(),
                         fg: Rgba::WHITE,
                         bg: Rgba::BLACK,
+                        italic: false,
                     }],
                 }],
                 cursor: None,

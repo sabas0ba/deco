@@ -13,7 +13,7 @@ deco divides its window into three regions: the **editor**, a **side bar** along
 | | `workbench.action.focusActiveEditorGroup` |
 | | `workbench.action.closeSidebar`, `workbench.action.closePanel` |
 
-The side bar displays the [file tree](files.md) or [source-control view](git.md). The panel has no implemented views yet. Empty regions display a label identifying the planned view. This page describes region layout and keyboard focus; feature pages describe the views within those regions.
+The side bar displays the [file tree](files.md) or [source-control view](git.md), and the panel displays the [integrated terminal](terminal.md) or the [problems view](language-servers.md#the-problems-view). A region with no view displays a label identifying the planned view. This page describes region layout and keyboard focus; feature pages describe the views within those regions.
 
 ## Where the space comes from
 
@@ -55,10 +55,10 @@ There is no setting for the width. VS Code has no such setting either; it stores
 
 ## Both frontends
 
-Both frontends use the same layout; only the units differ. The terminal renderer draws the regions in cells, and the GPU frontend multiplies the same rectangles by its font metrics. The GPU frontend draws the dividing rules with box-drawing characters, as the terminal does, and fills the current line, the selections and the caret with rectangles under the text.
+Both frontends draw the same frame. The terminal frontend's renderer lays out the regions as rows of coloured cells, and the GPU frontend places those cells on a grid of its font's measurements: each background that differs from the editor's is a rectangle, each run of text is shaped at its column, and a character two columns wide is placed on its own so the text after it stays in its column. The caret, which the terminal draws itself, is drawn by the GPU frontend in `editor.cursorStyle`, and as a block in the terminal panel.
 
 ## Not built yet
 
-The panel has no implemented views. `` ctrl+` `` (`workbench.action.terminal.toggleTerminal`) reports that the terminal is not implemented. Terminal support requires a PTY and terminal rendering. See the [roadmap](roadmap.md) for planned panel features.
+The panel has two views, the [terminal](terminal.md) and the [problems view](language-servers.md#the-problems-view). The output view is not implemented, and the panel has no tabs for choosing a view: each view's own key selects it. See the [roadmap](roadmap.md) for planned panel features.
 
 A region cannot be resized or dragged to the other side. The setting is the only way to move the side bar. Persisting resized dimensions would also require storage for view state.

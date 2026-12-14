@@ -51,6 +51,7 @@ Settings deco resolves into an open document's behaviour: `editor.tabSize`,
 `editor.wordWrap`, `editor.wordWrapColumn`, `editor.wrappingIndent`,
 `editor.autoClosingBrackets`, `editor.autoIndent`, `editor.trimAutoWhitespace`,
 `files.autoSave`, `files.autoSaveDelay`, `editor.renderControlCharacters`,
+`editor.unicodeHighlight.invisibleCharacters`,
 `editor.lineNumbers`,
 `editor.renderWhitespace`, `editor.cursorStyle`,
 `editor.cursorSurroundingLines`, `editor.scrollBeyondLastLine`,
@@ -76,10 +77,9 @@ These are read only from deco's defaults and your user settings. Workspace, fold
 
 If the sandbox is `"container"` and no runtime can be found, deco **refuses to start the extension host** and names this setting in the error. It does not fall back to `"process"`. See [Extensions](extensions.md#the-container) for the reason.
 
-Four keys have a **default** in deco but are not used yet: `editor.tabCompletion`, `editor.largeFileOptimizations`, `files.encoding` and
-`workbench.editor.enablePreview`. Changing these values currently has no effect.
+Two keys have a **default** in deco but are not used yet: `editor.tabCompletion` and `editor.largeFileOptimizations`. Changing these values currently has no effect.
 
-`editor.fontFamily`, `editor.fontSize` and `editor.lineHeight` apply only to the GPU frontend, because a terminal has no font size. The GPU frontend does not wrap or draw whitespace, so `editor.wordWrap`, `editor.wrappingIndent`, `editor.renderWhitespace`, `editor.rulers` and `editor.lineNumbers: "interval"` apply only to the terminal frontend. The [top-level README](https://github.com/sabas0ba/deco#readme) lists features that are not built.
+`editor.fontFamily`, `editor.fontSize` and `editor.lineHeight` apply only to the GPU frontend, because a terminal has no font size. The font should be monospace: the GPU frontend places text on a grid of the font's advance width, as a terminal does. Every other display setting applies to both frontends, which draw the same frame. The [top-level README](https://github.com/sabas0ba/deco#readme) lists features that are not built.
 
 Unknown keys are kept rather than rejected, because settings files written for VS Code contain many keys that deco does not use.
 
@@ -123,6 +123,33 @@ Four settings change how the text area looks rather than how it behaves.
 - **`line-thin` and `block-outline` are mapped** to `line` and `block`. `DECSCUSR` supports a bar, a block and an underline, with no thin or hollow variants, so deco uses the nearest shape.
 
 `editor.cursorBlinking` is not read. The caret blinks, which is VS Code's default.
+
+### File encodings
+
+`files.encoding` (default `utf8`) is the encoding a file is read in and saved in, with VS Code's values:
+
+| Value | Encoding |
+| --- | --- |
+| `utf8` | UTF-8 |
+| `utf8bom` | UTF-8 with a byte order mark, which a save writes |
+| `utf16le`, `utf16be` | UTF-16, with a byte order mark |
+| `windows1252` | Western (Windows 1252) |
+| `iso88591` | Western (ISO 8859-1), every byte its own code point |
+| `shiftjis` | Japanese (Shift JIS), as the WHATWG Encoding Standard defines it, which is Windows-31J |
+| `eucjp` | Japanese (EUC-JP); JIS X 0212 characters are read but cannot be saved |
+
+Like other settings it can be set per workspace or per language, for example `{ "files.encoding": "shiftjis" }` in a project's `.vscode/settings.json`. A **byte order mark** in the file wins over the setting, as in VS Code, and the file is saved with the same mark. The status bar names the encoding of a file that is not plain UTF-8.
+
+**deco never changes bytes it cannot read or write.** A file that is not valid in its encoding is not opened, and the message gives the byte offset of the first invalid sequence. A save that the encoding cannot hold, such as `é` in Shift_JIS, writes nothing and names the character and its line. This is stricter than VS Code, which replaces such bytes with U+FFFD and would write the replacements back. It also refuses the few characters the standard's encoders write as another character's bytes: U+00A5 YEN SIGN, which Shift_JIS and EUC-JP write as `0x5C`, reads back as a backslash.
+
+The encodings are deco's own code, in `deco-encoding`, following the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/) and its index tables, copied unchanged with their licence into `crates/deco-encoding/data/whatwg/`. No encoding crate is used. A remote session reads and writes files as UTF-8 for now, because its server transfers text.
+
+**Change File Encoding** (`workbench.action.editor.changeEncoding`, from the command palette) offers VS Code's two actions, and then the encodings above with the current one selected:
+
+- **Reopen with Encoding** reads the file again in the chosen encoding, ignoring a byte order mark of another encoding: a UTF-8 mark read as Windows 1252 appears as `ï»¿`. It is refused while the document has unsaved changes, because the text is replaced. Reopening is not an edit, and the choice is kept until the file is closed.
+- **Save with Encoding** writes the document in the chosen encoding, which then becomes its encoding. A save the encoding cannot hold writes nothing and keeps the previous encoding. For an untitled document it sets the encoding and asks for a path.
+
+Neither is available in a remote session. Other encodings and `files.autoGuessEncoding` are not built.
 
 ### Saving on a delay
 
