@@ -17,7 +17,7 @@ Features that VS Code has and deco does not, with their prerequisites:
 | Task runner (`tasks.json`, `ctrl+shift+b`) | the terminal (built), to execute tasks |
 | Test runner | the task runner, and later the extension host |
 | Self-update | nothing — `cargo xtask dist` already builds what it would install |
-| AI features — inline completions, chat, agent mode, MCP (`chat.disableAIFeatures`) | the extension host, ghost text, and the panel; agents additionally on `WorkspaceEdit` and the terminal; the disable setting has no prerequisites and is implemented first |
+| AI features — inline completions, chat, agent mode, MCP (`chat.disableAIFeatures`) | the extension host, ghost text, and the panel; agents additionally on `WorkspaceEdit` and the terminal; the disable setting has no prerequisites and is planned first |
 | Debugging (DAP) | the panel; by far the largest item here |
 
 These dependencies determine the order of the sections below. The remaining shared work is **implementing extension-host APIs**. The layout regions and `WorkspaceEdit` are already implemented. The **[side bar and panel](chrome.md)** provide regions for the file tree, source-control view and terminal. **`WorkspaceEdit`** ([below](#the-gaps-behind-the-features)) is already used by rename, code actions and workspace-wide replace, and is intended for an agent's turn. The file tree's create, rename and delete use a separate file operation type, because a `WorkspaceEdit` describes edits within files; see [The file tree](files.md).
