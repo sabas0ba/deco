@@ -5,8 +5,8 @@ name: CI
 #
 # Actions are pinned to commit SHAs rather than tags. A tag is mutable, so a
 # tag reference such as `@v4` runs whatever the action's repository puts there.
-# The trailing comment records the release of each SHA, and
-# .github/dependabot.yml updates the pins.
+# The trailing comment records the release of each SHA. The pins are updated
+# by hand.
 #
 #
 # What runs when, and why
