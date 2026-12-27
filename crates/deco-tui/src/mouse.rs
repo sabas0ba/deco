@@ -235,6 +235,11 @@ pub(crate) fn tree_showing(session: &Session) -> bool {
     session.side_bar_view() == SideBarView::Explorer && session.explorer().is_some()
 }
 
+/// Whether the side bar shows a scrollable view (explorer tree or source control).
+pub(crate) fn side_bar_scrollable(session: &Session) -> bool {
+    tree_showing(session) || session.side_bar_view() == SideBarView::SourceControl
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

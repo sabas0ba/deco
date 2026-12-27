@@ -2008,11 +2008,16 @@ fn status_bar(session: &Session, width: usize, palette: &Palette) -> Row {
         deco_encoding::Encoding::Utf8 => String::new(),
         other => format!("{}  ", other.label()),
     };
+    let eol = match session.document.buffer.line_ending() {
+        deco_core::LineEnding::Lf => "",
+        deco_core::LineEnding::Crlf => "CRLF  ",
+    };
     let right = format!(
-        " {}{}{}  {}{}  Ln {}, Col {} ",
+        " {}{}{}  {}{}{}  Ln {}, Col {} ",
         branch_summary(session),
         problem_summary(session),
         language,
+        eol,
         encoding,
         indentation(session),
         cursor.line + 1,

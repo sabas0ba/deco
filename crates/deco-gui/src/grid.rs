@@ -41,10 +41,11 @@ impl Metrics {
     /// glyph whose advance differs from the cell drifts away from its column.
     pub fn from_session(session: &Session, scale: f32) -> Self {
         let settings = &session.document.settings;
-        let font_size = settings.font_size * scale;
+        let zoom = 1.1_f32.powi(i32::from(session.zoom_level()));
+        let font_size = (settings.font_size * zoom * scale).clamp(4.0, 200.0);
         Self {
             font_size,
-            line_height: (settings.effective_line_height() * scale).max(1.0),
+            line_height: (settings.effective_line_height() * zoom * scale).max(1.0),
             cell_width: (font_size * 0.6).max(1.0),
         }
     }
@@ -485,6 +486,18 @@ mod tests {
         // Left of and above the window.
         assert_eq!(metrics.nearest_cell(-30.0, -1.0, size), (0, 0));
         assert_eq!(metrics.nearest_cell(f32::NAN, f32::NAN, size), (0, 0));
+    }
+
+    #[test]
+    fn zoom_level_scales_font_size_and_line_height() {
+        let mut session = Session::with_defaults();
+        let base = Metrics::from_session(&session, 1.0);
+        session.run("workbench.action.zoomIn", None, 0);
+        let zoomed = Metrics::from_session(&session, 1.0);
+        assert!(zoomed.font_size > base.font_size);
+        assert!(zoomed.line_height > base.line_height);
+        session.run("workbench.action.zoomReset", None, 0);
+        assert_eq!(Metrics::from_session(&session, 1.0), base);
     }
 }
 

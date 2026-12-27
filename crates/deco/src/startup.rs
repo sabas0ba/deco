@@ -1,14 +1,9 @@
-//! Turning a command line and a configuration directory into a session.
+//! Session initialization from parsed CLI flags and configuration directories.
 //!
-//! This is the work between `main` returning from [`crate::cli::parse`] and a
-//! frontend drawing its first frame. It is a module rather than part of `main`
-//! so that it has two callers: the binary, against the machine it is installed
-//! on, and tests, against a home directory they created.
-//!
-//! Nothing here reads the process environment. The three values that would
-//! otherwise come from it (the home directory, the platform's configuration
-//! layout, and the platform whose keybindings apply) are held in [`Boot`].
-//! `main` is the only caller that fills it in from the process.
+//! Separates configuration resolution and local file loading from `main` so
+//! both the binary and end-to-end tests share the same startup path without
+//! mutating process-global environment variables. Host inputs are passed via
+//! [`Boot`].
 
 use std::path::{Path, PathBuf};
 
@@ -64,22 +59,20 @@ impl Boot {
 /// startup. A typo in `settings.json` should be reported, but it should not
 /// prevent the requested file from opening.
 pub fn session(cli: &Cli, boot: &Boot, remote_settings: Option<&str>) -> Session {
-    // The first file determines the workspace. When files come from different
-    // places one must be chosen, and the first is the one the user gave first.
-    //
-    // The path is made absolute before the walk. `workspace_root_for` climbs the
-    // path and checks whether each directory contains a `.git` or a `.vscode`.
-    // With a relative path, each check is relative to the process's working
-    // directory, so the result was correct only when that directory matched the
-    // one the path was relative to. They match for `deco src/main.rs` in a
-    // shell, but not for callers that resolve paths themselves. The problem was
-    // found when a test ran deco against its own workspace.
+    // Prefer an explicit `--workspace` on local launches; otherwise infer the
+    // workspace root by walking upwards from the first requested file.
     let workspace = cli
-        .files
-        .first()
-        .map(|path| absolute(path, boot.cwd.as_deref()))
+        .workspace
         .as_deref()
-        .and_then(crate::config::workspace_root_for);
+        .filter(|_| cli.remote.is_none())
+        .map(|dir| absolute(dir, boot.cwd.as_deref()))
+        .or_else(|| {
+            cli.files
+                .first()
+                .map(|raw| split_file_arg(raw, cli.goto, boot.cwd.as_deref()).0)
+                .as_deref()
+                .and_then(crate::config::workspace_root_for)
+        });
     let loaded = if cli.clean {
         // `--clean` means no configuration, and that includes the remote's
         // settings.
@@ -108,6 +101,61 @@ pub fn session(cli: &Cli, boot: &Boot, remote_settings: Option<&str>) -> Session
     session
 }
 
+/// Resolves and validates an explicit local `--workspace <DIR>` argument.
+pub fn local_workspace(cli: &Cli, boot: &Boot) -> Result<Option<PathBuf>> {
+    if cli.remote.is_some() {
+        return Ok(None);
+    }
+    let Some(raw) = cli.workspace.as_deref() else {
+        return Ok(None);
+    };
+    let dir = absolute(raw, boot.cwd.as_deref());
+    if !dir.exists() {
+        anyhow::bail!("workspace directory {} does not exist", dir.display());
+    }
+    if !dir.is_dir() {
+        anyhow::bail!("workspace {} is not a directory", dir.display());
+    }
+    Ok(Some(dir))
+}
+
+/// Resolves the first command-line file argument, stripping `:line[:column]`
+/// when appropriate so workspace discovery uses the actual file path.
+pub fn resolved_first_file(cli: &Cli, boot: &Boot) -> Option<PathBuf> {
+    if cli.remote.is_some() {
+        return cli.files.first().cloned();
+    }
+    cli.files
+        .first()
+        .map(|raw| split_file_arg(raw, cli.goto, boot.cwd.as_deref()).0)
+}
+
+/// Splits a command-line file argument into `(absolute_path, optional_position)`.
+///
+/// With `goto: true` (`-g` / `--goto`), `file:line[:column]` always extracts
+/// the cursor position. Without `-g`, a literal path that exists on disk wins;
+/// otherwise `file:line[:column]` is accepted when `file` already exists.
+pub fn split_file_arg(
+    raw: &Path,
+    goto: bool,
+    cwd: Option<&Path>,
+) -> (PathBuf, Option<deco_editor::Position>) {
+    let literal = absolute(raw, cwd);
+    if !goto && literal.exists() {
+        return (literal, None);
+    }
+    if let Some(raw_str) = raw.to_str() {
+        let (file_part, location) = deco_editor::prompt::parse_file_location(raw_str);
+        if location.is_some() && !file_part.is_empty() {
+            let candidate = absolute(Path::new(file_part), cwd);
+            if goto || candidate.is_file() {
+                return (candidate, location);
+            }
+        }
+    }
+    (literal, None)
+}
+
 /// Opens each file from the command line, reading it from this machine.
 ///
 /// A path that does not exist yet is a new file, not an error; editors are
@@ -115,14 +163,25 @@ pub fn session(cli: &Cli, boot: &Boot, remote_settings: Option<&str>) -> Session
 /// error. If the editor opened an empty buffer for a file it could not read,
 /// saving that buffer would truncate the file.
 pub fn open_local(session: &mut Session, files: &[PathBuf], boot: &Boot) -> Result<()> {
-    for path in files {
-        // Make the path absolute before the session sees it. Every other way of
-        // opening a file (quick open, `ctrl+o`, a search result, a jump to a
-        // definition) resolves the path first. A relative path from here never
-        // compared equal to those, so `deco src/main.rs` followed by picking the
-        // same file from `ctrl+p` opened it twice, in two buffers with two undo
-        // histories.
-        let path = absolute(path, boot.cwd.as_deref());
+    open_local_with_goto(session, files, false, boot)
+}
+
+/// Like [`open_local`], honouring `-g` / `--goto` `file:line[:column]` targets.
+pub fn open_local_with_goto(
+    session: &mut Session,
+    files: &[PathBuf],
+    goto: bool,
+    boot: &Boot,
+) -> Result<()> {
+    for raw in files {
+        let (path, location) = split_file_arg(raw, goto, boot.cwd.as_deref());
+        if path.is_dir() {
+            anyhow::bail!(
+                "could not read {}: is a directory (pass `--workspace {}` to open a workspace)",
+                path.display(),
+                raw.display()
+            );
+        }
         let default = deco_tui::text_file::default_encoding(&session.settings, &path);
         let (text, encoding) = match deco_tui::text_file::read(&path, default) {
             Ok(read) => read,
@@ -133,6 +192,13 @@ pub fn open_local(session: &mut Session, files: &[PathBuf], boot: &Boot) -> Resu
         };
         session.open(path.clone(), &text);
         session.set_encoding_of(&path, encoding);
+        if let Some(at) = location {
+            let clamped = session.document.buffer.clamp_position(at);
+            session.view.selections = deco_editor::SelectionSet::caret(clamped);
+            session
+                .view
+                .reveal_cursor(&session.document.buffer, &session.document.settings);
+        }
     }
     Ok(())
 }
@@ -195,6 +261,15 @@ pub fn config_report(session: &Session) -> String {
         out,
         "extension sandbox   {}",
         shown(&deco_tui::extensions::sandbox_summary(&session.settings))
+    );
+    let _ = writeln!(
+        out,
+        "ai features         {}",
+        if deco_tui::extensions::ai_disabled(&session.settings) {
+            "disabled"
+        } else {
+            "enabled"
+        }
     );
     for problem in &session.problems {
         let _ = writeln!(out, "problem             {}", shown(problem));

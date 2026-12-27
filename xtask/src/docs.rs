@@ -628,6 +628,16 @@ impl Take {
                     }
                 }
             }
+            deco_scm::Operation::UnstageAll => {
+                for (_, staged, worktree) in self.scm.iter_mut() {
+                    if *staged != '.' {
+                        if *worktree == '.' {
+                            *worktree = if *staged == 'A' { '?' } else { *staged };
+                        }
+                        *staged = '.';
+                    }
+                }
+            }
             // The staged changes are now in HEAD. A file modified again after
             // staging remains as a working-tree change.
             deco_scm::Operation::Commit(_) => {
@@ -649,6 +659,13 @@ impl Take {
                     if held.as_str() == path.to_string_lossy() {
                         *worktree = '.';
                     }
+                }
+                self.scm
+                    .retain(|(_, staged, worktree)| *staged != '.' || *worktree != '.');
+            }
+            deco_scm::Operation::DiscardAll { .. } => {
+                for (_, _, worktree) in self.scm.iter_mut() {
+                    *worktree = '.';
                 }
                 self.scm
                     .retain(|(_, staged, worktree)| *staged != '.' || *worktree != '.');

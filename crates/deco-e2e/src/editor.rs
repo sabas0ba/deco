@@ -55,7 +55,7 @@ impl Editor {
             _ => None,
         };
         let mut session = deco::startup::session(&cli, &boot, remote_settings.as_deref());
-        if let Some(remote) = remote.as_mut() {
+        let local_workspace = if let Some(remote) = remote.as_mut() {
             // Fetched through the connection rather than read from disk, as the
             // binary does in a remote session. The documents therefore have the
             // remote side's relative paths.
@@ -63,30 +63,38 @@ impl Editor {
                 let text = remote.client.read(&path.display().to_string())?;
                 session.open(path.clone(), &text);
             }
+            None
         } else {
-            deco::startup::open_local(&mut session, &cli.files, &boot)?;
-        }
+            let ws = deco::startup::local_workspace(&cli, &boot)?;
+            deco::startup::open_local_with_goto(&mut session, &cli.files, cli.goto, &boot)?;
+            ws
+        };
         deco::startup::focus_first(&mut session, cli.files.len());
 
         // Made absolute here, as the binary's working directory would make it.
         // The driver resolves a relative path against the process's working
         // directory, but a scenario's working directory is a field, not a
         // property of the process.
-        let started_with = cli
-            .files
-            .first()
-            .map(|path| deco::startup::absolute(path, boot.cwd.as_deref()));
+        let started_with = if remote.is_some() {
+            cli.files
+                .first()
+                .map(|path| deco::startup::absolute(path, boot.cwd.as_deref()))
+        } else {
+            deco::startup::resolved_first_file(&cli, &boot)
+        };
 
         let driver = Driver::start(
             &mut session,
             Options {
                 started_with,
+                workspace: local_workspace,
                 remote,
                 extension_roots: scenario.extension_roots(),
                 // Under the scenario's home, so a permission answer is written
                 // to the scenario's own directory. A second launch of the same
                 // scenario can check that the answer was saved.
                 permissions_file: Some(scenario.home().join("deco/permissions.json")),
+                config_paths: (!cli.clean).then(|| scenario.deco_paths()),
                 home: Some(scenario.home().to_path_buf()),
                 cwd: boot.cwd.clone(),
                 size: scenario.terminal_size(),

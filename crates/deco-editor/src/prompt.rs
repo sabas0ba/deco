@@ -107,6 +107,8 @@ pub enum PromptKind {
     /// Opens when navigation reaches the field. Closing it without choosing
     /// keeps the option already in the field, which is the first.
     SnippetChoice,
+    /// `workbench.action.editor.changeEOL`: `LF` or `CRLF`.
+    EndOfLine,
 }
 
 impl PromptKind {
@@ -141,6 +143,7 @@ impl PromptKind {
             Self::ConfirmDiscard => "Discard permanently? (y/n)",
             Self::Snippets => "Insert snippet:",
             Self::SnippetChoice => "Choose:",
+            Self::EndOfLine => "Select end of line sequence:",
         }
     }
 
@@ -184,6 +187,7 @@ impl PromptKind {
             (Self::Snippets, _) => "snippets",
             (Self::SnippetChoice, 1) => "option",
             (Self::SnippetChoice, _) => "options",
+            (Self::EndOfLine, _) => "",
             // Typed or answered with a key: no list.
             (Self::NewFile, _)
             | (Self::NewFolder, _)
@@ -230,6 +234,7 @@ impl PromptKind {
             Self::ConfirmDiscard => "the discard confirmation",
             Self::Snippets => "the snippet list",
             Self::SnippetChoice => "the snippet choice list",
+            Self::EndOfLine => "the line-ending picker",
         }
     }
 
@@ -269,8 +274,38 @@ impl PromptKind {
                 | Self::Branches
                 | Self::ConfirmCheckout
                 | Self::SnippetChoice
+                | Self::EndOfLine
         )
     }
+}
+
+/// Splits an optional `:line` or `:line:column` 1-based suffix from `query`,
+/// returning `(file_part, Some(0-based Position))` when valid.
+pub fn parse_file_location(query: &str) -> (&str, Option<deco_core::Position>) {
+    let trimmed = query.trim_end();
+    let Some((head, tail)) = trimmed.rsplit_once(':') else {
+        return (query, None);
+    };
+    let Ok(second) = tail.parse::<u32>() else {
+        return (query, None);
+    };
+    if second == 0 {
+        return (query, None);
+    }
+    if let Some((file_part, line_part)) = head.rsplit_once(':') {
+        // Guard against Windows drive letters like `C:12`: a 1-char ASCII letter
+        // before `:` on Windows could be a drive if followed by `\`, whereas
+        // `file.rs:12:5` has digits in `line_part`.
+        if let Ok(line) = line_part.parse::<u32>() {
+            if line > 0 {
+                return (
+                    file_part,
+                    Some(deco_core::Position::new(line - 1, second - 1)),
+                );
+            }
+        }
+    }
+    (head, Some(deco_core::Position::new(second - 1, 0)))
 }
 
 /// Compares two titles case-insensitively.
@@ -472,6 +507,15 @@ impl Prompt {
         };
     }
 
+    /// Moves the selection by `rows` without wrapping, for mouse wheel scrolling.
+    pub fn scroll_by(&mut self, rows: isize) {
+        if self.matching.is_empty() {
+            return;
+        }
+        let max = self.matching.len() - 1;
+        self.selected = (self.selected as isize + rows).clamp(0, max as isize) as usize;
+    }
+
     /// Applies a command to the text field, if it owns it.
     ///
     /// Re-filters afterwards, so the list always describes what is typed.
@@ -495,7 +539,12 @@ impl Prompt {
     /// The selection does not follow a previously selected choice. The reason is
     /// in the comment where the selection is reset.
     fn refilter(&mut self) {
-        let query = self.input.text();
+        let raw_query = self.input.text();
+        let query = if self.kind == PromptKind::Files {
+            parse_file_location(raw_query).0
+        } else {
+            raw_query
+        };
 
         let mut scored: Vec<(Rank, usize)> = self
             .choices

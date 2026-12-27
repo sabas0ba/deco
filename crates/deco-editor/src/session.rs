@@ -408,12 +408,25 @@ fn comparison_rows(
 /// Exactly the bytes to write for `document`.
 ///
 /// Uses the document's *own* settings, not the session's.
-/// `files.insertFinalNewline` can differ per language, and saving all tabs must
-/// apply each document's value.
+/// `files.insertFinalNewline` and `files.trimTrailingWhitespace` can differ per
+/// language, and saving all tabs must apply each document's value.
 fn contents_of(document: &Document) -> String {
-    let mut text = document.buffer.to_disk_string();
+    let eol = document.buffer.line_ending().as_str();
+    let mut text = if document.settings.trim_trailing_whitespace {
+        let mut lines = Vec::with_capacity(document.buffer.line_count());
+        for index in 0..document.buffer.line_count() {
+            let line = document
+                .buffer
+                .line_content(index)
+                .map(|slice| slice.to_string())
+                .unwrap_or_default();
+            lines.push(line.trim_end_matches([' ', '\t']).to_owned());
+        }
+        lines.join(eol)
+    } else {
+        document.buffer.to_disk_string()
+    };
     if document.settings.insert_final_newline && !text.ends_with('\n') {
-        let eol = document.buffer.line_ending().as_str();
         text.push_str(eol);
     }
     text
@@ -469,14 +482,11 @@ pub struct Session {
     split_focused: bool,
     /// A read-only, side-by-side source-control comparison over the active tab.
     comparison: Option<ComparisonView>,
-    /// Paths that have been on screen, most recently first.
+    /// Paths that have been on screen in this session, most recently first.
     ///
-    /// Quick open (`ctrl+p`) lists these first, because the wanted file is
-    /// usually one that was recently open. VS Code orders quick open the same way.
-    ///
-    /// **This session only.** VS Code keeps its history in workspace storage. deco
-    /// [writes no files](../../../docs/configuration.md), so the list starts empty
-    /// in each session and is not persisted.
+    /// Quick open (`ctrl+p`) orders equally matching candidates by recency.
+    /// Kept in memory for the active session rather than written to workspace
+    /// storage.
     recent: Vec<PathBuf>,
     /// Tabs to the left of the active one, in display order.
     ///
@@ -490,6 +500,8 @@ pub struct Session {
     right: Vec<Tab>,
     /// Context keys that `when` clauses read.
     pub context: ContextKeys,
+    /// Platform the keymap and context keys were built for.
+    platform: Platform,
     /// Where cut and copy put their text.
     pub clipboard: Box<dyn Clipboard>,
     /// User and workspace snippets, offered by `editor.action.insertSnippet`
@@ -502,21 +514,12 @@ pub struct Session {
     /// Commands the frontend implements, offered in the palette alongside the
     /// core's own.
     ///
-    /// Filled in by the frontend at startup. The core cannot know whether a
-    /// command it forwards will be handled. For example, the terminal frontend
-    /// can format a document because it has a language-server client, and the
-    /// GPU frontend cannot. Listing a command without knowing that it is handled
-    /// would make the palette offer actions the editor cannot perform.
+    /// Populated by the active frontend at startup so the palette lists only
+    /// commands the running host can carry out (LSP requests, theme loading,
+    /// extension commands).
     pub frontend_commands: Vec<crate::commands::PaletteEntry>,
-    /// Whether the frontend can draw a line broken across several rows.
-    ///
-    /// Declared by the frontend for the same reason as
-    /// [`Session::frontend_commands`]: the core cannot know the frontend's
-    /// capabilities. The GPU frontend lays out one document line per row. If the
-    /// session wrapped lines anyway, it would scroll and move the caret by rows
-    /// that frontend never draws, and the caret would not match the text.
-    ///
-    /// True by default, which is the terminal frontend and every test.
+    /// Whether the frontend supports rendering soft-wrapped lines across
+    /// multiple display rows.
     pub frontend_wraps: bool,
     /// The find bar, open or not.
     ///
@@ -558,6 +561,10 @@ pub struct Session {
     side_bar: bool,
     /// Whether the panel is showing.
     panel: bool,
+    /// Saved `(side_bar, panel)` visibility while Zen Mode is active.
+    zen_restore: Option<(bool, bool)>,
+    /// Font-size zoom offset in steps (`-8..=16`), applied by frontends that control font size.
+    zoom_level: i8,
     /// The terminals in the panel, in the order they were created.
     terminals: Vec<crate::terminal::TerminalPanel>,
     /// Which of `terminals` the panel shows and keys go to.
@@ -824,6 +831,7 @@ impl Session {
             // Seeded from the same platform the keymap was built for, so a
             // `!isMac` binding cannot be chosen and then gated out.
             context: ContextKeys::for_platform(platform),
+            platform,
             clipboard: Box::new(MemoryClipboard::default()),
             snippets: Vec::new(),
             status: None,
@@ -839,6 +847,8 @@ impl Session {
             problems,
             side_bar: false,
             panel: false,
+            zen_restore: None,
+            zoom_level: 0,
             terminals: Vec::new(),
             active_terminal: 0,
             next_terminal_id: 1,
@@ -876,6 +886,39 @@ impl Session {
     /// A session with only the built-in defaults.
     pub fn with_defaults() -> Self {
         Self::new(Settings::with_defaults(), None, Platform::host())
+    }
+
+    /// Replaces the user settings layer and refreshes every open document's
+    /// resolved [`EditorSettings`]. Returns the configured colour theme name.
+    pub fn reload_user_settings(
+        &mut self,
+        source: &str,
+    ) -> std::result::Result<Option<String>, deco_config::SettingsError> {
+        self.settings.load_layer(deco_config::Scope::User, source)?;
+        let active_lang = self.document.language().map(str::to_owned);
+        self.document.settings = EditorSettings::resolve(&self.settings, active_lang.as_deref());
+        for tab in self.left.iter_mut().chain(self.right.iter_mut()) {
+            let lang = tab.document.language().map(str::to_owned);
+            tab.document.settings = EditorSettings::resolve(&self.settings, lang.as_deref());
+        }
+        self.relayout();
+        self.refresh_context();
+        Ok(self
+            .settings
+            .get_str("workbench.colorTheme", None)
+            .map(str::to_owned))
+    }
+
+    /// Rebuilds the active keymap with a freshly saved `keybindings.json`.
+    pub fn reload_user_keybindings(&mut self, source: &str) -> Vec<String> {
+        let (keymap, keymap_problems) = resolver::build(self.platform, Some(source));
+        self.keymap = keymap;
+        let reported: Vec<String> = keymap_problems
+            .iter()
+            .map(|p| format!("keybindings.json entry {}: {}", p.index, p.message))
+            .collect();
+        self.problems.extend(reported.iter().cloned());
+        reported
     }
 
     /// Replaces the open document.
@@ -1548,6 +1591,7 @@ impl Session {
         }
         self.context
             .set("inSnippetMode", self.document.snippet.is_some());
+        self.context.set("inZenMode", self.zen_restore.is_some());
         self.note_active_document();
         let selections = self
             .comparison
@@ -1801,6 +1845,16 @@ impl Session {
             // wrap width.
             "workbench.action.toggleSidebarVisibility" => self.toggle_side_bar(),
             "workbench.action.togglePanel" => self.toggle_panel(),
+            "workbench.action.toggleZenMode" => self.toggle_zen_mode(),
+            "workbench.action.zoomIn" => self.adjust_zoom(Some(1)),
+            "workbench.action.zoomOut" => self.adjust_zoom(Some(-1)),
+            "workbench.action.zoomReset" => self.adjust_zoom(None),
+            "workbench.action.openSettings" => {
+                Outcome::OpenConfigFile(crate::commands::ConfigFileKind::Settings)
+            }
+            "workbench.action.openGlobalKeybindings" => {
+                Outcome::OpenConfigFile(crate::commands::ConfigFileKind::Keybindings)
+            }
             "workbench.action.terminal.toggleTerminal" => self.toggle_terminal(),
             "workbench.action.terminal.new" => self.new_terminal(),
             "workbench.action.terminal.focusNext" => self.cycle_terminal(Direction::Next),
@@ -1824,7 +1878,9 @@ impl Session {
             "git.stage" => self.stage_selected(),
             "git.stageAll" => self.stage_all(),
             "git.unstage" => self.unstage_selected(),
+            "git.unstageAll" => self.unstage_all(),
             "git.clean" => self.ask_discard(),
+            "git.cleanAll" => self.ask_discard_all(),
             "git.commit" => self.ask_commit_message(),
             "git.checkout" => self.ask_checkout(),
             "git.refresh" => {
@@ -1971,6 +2027,11 @@ impl Session {
             "workbench.action.nextEditor" => self.cycle_tab(Direction::Next),
             "workbench.action.previousEditor" => self.cycle_tab(Direction::Prev),
             "workbench.action.closeActiveEditor" => self.close_editor(),
+            "workbench.action.closeOtherEditors" => self.close_other_tabs(),
+            "workbench.action.closeSavedEditors" => self.close_saved_tabs(),
+            "workbench.action.closeAllEditors" => self.close_all_tabs(),
+            "copyFilePath" => self.copy_active_path(false),
+            "copyRelativeFilePath" => self.copy_active_path(true),
             "workbench.action.splitEditor" | "workbench.action.splitEditorRight" => self.split(),
             "workbench.action.focusFirstEditorGroup" => self.focus_group(0),
             "workbench.action.focusSecondEditorGroup" => self.focus_group(1),
@@ -1982,6 +2043,7 @@ impl Session {
             }
             "workbench.action.editor.changeLanguageMode" => self.offer_languages(),
             "workbench.action.editor.changeEncoding" => self.offer_encoding_actions(),
+            "workbench.action.editor.changeEOL" => self.offer_eol(),
             // Checked before `commands::execute` returns `Outcome::Save`. A
             // document with no path cannot be written, so `ctrl+s` opens Save As,
             // as in VS Code. Otherwise an untitled tab could not be saved, and so
@@ -2021,6 +2083,22 @@ impl Session {
             // the fallback that types an unbound printable key does not go
             // through the keymap, so a clause cannot apply to it.
             _ if self.focus != Focus::Editor => Outcome::Handled,
+            "tab"
+                if self.document.settings.tab_completion != deco_config::TabCompletion::Off
+                    && self.document.snippet.is_none() =>
+            {
+                if let Some(outcome) = self.try_tab_snippet_completion(now_ms) {
+                    outcome
+                } else {
+                    let mut ctx = Context {
+                        document: &mut self.document,
+                        view: &mut self.view,
+                        clipboard: self.clipboard.as_mut(),
+                        now_ms,
+                    };
+                    commands::execute(&mut ctx, command, args)
+                }
+            }
             _ => {
                 let mut ctx = Context {
                     document: &mut self.document,
@@ -2780,7 +2858,25 @@ impl Session {
                 }
                 None => Outcome::Message(format!("no language matches `{}`", prompt.text())),
             },
+            PromptKind::EndOfLine => match prompt.selected().map(|entry| entry.id.as_str()) {
+                Some("lf") => self.set_line_ending(deco_core::LineEnding::Lf),
+                Some("crlf") => self.set_line_ending(deco_core::LineEnding::Crlf),
+                _ => Outcome::Message(format!("no sequence matches `{}`", prompt.text())),
+            },
             PromptKind::Files | PromptKind::SearchResults | PromptKind::Symbols => {
+                if prompt.kind() == PromptKind::Files {
+                    let (file_part, parsed_pos) = crate::prompt::parse_file_location(prompt.text());
+                    if file_part.trim().is_empty() && parsed_pos.is_some() {
+                        let line_spec = prompt.text().trim().trim_start_matches(':');
+                        return self.go_to_line(line_spec);
+                    }
+                    if let Some(entry) = prompt.selected() {
+                        return Outcome::OpenFile {
+                            path: PathBuf::from(&entry.id),
+                            at: parsed_pos.or(entry.at),
+                        };
+                    }
+                }
                 match prompt.selected() {
                     // The frontend reads the file, because the core has no
                     // filesystem.
@@ -3860,6 +3956,15 @@ impl Session {
         }
     }
 
+    /// Applies pre-save transformations (`files.trimTrailingWhitespace`) to the
+    /// active document buffer so the buffer and written bytes stay identical.
+    pub fn prepare_save(&mut self, now_ms: u64) {
+        if self.document.settings.trim_trailing_whitespace {
+            self.document
+                .trim_trailing_whitespace(&mut self.view, now_ms);
+        }
+    }
+
     /// Text to write to disk for the open document.
     pub fn save_contents(&self) -> String {
         contents_of(&self.document)
@@ -3907,6 +4012,14 @@ impl Session {
         &mut self,
         mut write: impl FnMut(&Path, &str, deco_encoding::Encoding) -> Result<(), String>,
     ) -> Outcome {
+        for (document, view) in self.documents_and_views() {
+            if document.dirty
+                && document.path.is_some()
+                && document.settings.trim_trailing_whitespace
+            {
+                document.trim_trailing_whitespace(view, 0);
+            }
+        }
         let pending = self.unsaved();
         let untitled = self.unsaved_untitled();
         if pending.is_empty() && untitled == 0 {
@@ -4618,13 +4731,61 @@ impl Session {
         self.open_from_tree(click.count >= 2)
     }
 
-    /// The wheel over the side bar's tree: scrolls it without moving the
-    /// selection.
+    /// The wheel over the side bar: scrolls the explorer tree or the
+    /// source-control list without moving the selection.
     pub fn scroll_side_bar(&mut self, rows: isize) -> Outcome {
         let height = self.side_bar_rows();
-        if let Some(explorer) = self.explorer.as_mut() {
+        if self.side_bar_view == SideBarView::SourceControl {
+            self.source_control.scroll_by(rows, height);
+        } else if let Some(explorer) = self.explorer.as_mut() {
             explorer.scroll_by(rows, height);
         }
+        Outcome::Handled
+    }
+
+    /// The wheel over the problems view: moves through published diagnostics.
+    pub fn scroll_problems(&mut self, rows: isize) -> Outcome {
+        self.markers.move_by(rows);
+        Outcome::Handled
+    }
+
+    /// The wheel over an open prompt's list: moves the highlighted entry.
+    pub fn scroll_prompt(&mut self, rows: isize) -> Outcome {
+        if let Some(prompt) = self.prompt.as_mut() {
+            prompt.scroll_by(rows);
+        }
+        Outcome::Handled
+    }
+
+    /// Closes the tab at display index `index`, refusing if it has unsaved changes.
+    pub fn close_tab_at(&mut self, index: usize) -> Outcome {
+        if self.comparison.is_some() || index >= self.tab_count() {
+            return Outcome::Handled;
+        }
+        let active = self.active_tab();
+        if index == active {
+            return self.close_active_tab();
+        }
+        if index < active {
+            if self.left[index].document.dirty {
+                return Outcome::Message(format!(
+                    "{} has unsaved changes — save it first",
+                    self.left[index].document.title()
+                ));
+            }
+            self.left.remove(index);
+        } else {
+            let right_index = index - active - 1;
+            if self.right[right_index].document.dirty {
+                return Outcome::Message(format!(
+                    "{} has unsaved changes — save it first",
+                    self.right[right_index].document.title()
+                ));
+            }
+            self.right.remove(right_index);
+        }
+        self.relayout();
+        self.refresh_context();
         Outcome::Handled
     }
 
@@ -5659,6 +5820,83 @@ impl Session {
         })
     }
 
+    /// `git.unstageAll`: remove all staged entries from the index.
+    fn unstage_all(&mut self) -> Outcome {
+        let staged = self
+            .source_control
+            .rows()
+            .iter()
+            .any(|row| row.group == crate::scm::Group::Staged);
+        if !staged {
+            return Outcome::Message("nothing is staged".to_owned());
+        }
+        Outcome::GitOperation(deco_scm::Operation::UnstageAll)
+    }
+
+    /// `git.cleanAll`: confirm before discarding all unstaged and untracked files.
+    fn ask_discard_all(&mut self) -> Outcome {
+        if self.scm.is_none() {
+            return Outcome::Message("this is not a git repository".to_owned());
+        }
+        if let Some(conflict) = self
+            .source_control
+            .rows()
+            .iter()
+            .find(|row| row.group == crate::scm::Group::Conflicts)
+        {
+            return Outcome::Message(format!(
+                "{} has a merge conflict; resolve conflicts before discarding all changes",
+                conflict.name()
+            ));
+        }
+        let tracked: Vec<PathBuf> = self
+            .source_control
+            .rows()
+            .iter()
+            .filter(|row| row.group == crate::scm::Group::Changes)
+            .map(|row| row.path.clone())
+            .collect();
+        let untracked: Vec<PathBuf> = self
+            .source_control
+            .rows()
+            .iter()
+            .filter(|row| row.group == crate::scm::Group::Untracked)
+            .map(|row| row.path.clone())
+            .collect();
+        if tracked.is_empty() && untracked.is_empty() {
+            return Outcome::Message(
+                "there are no unstaged changes or untracked files to discard".to_owned(),
+            );
+        }
+        let dirty_paths: Vec<PathBuf> = self.unsaved().into_iter().map(|(path, _)| path).collect();
+        if let Some(unsaved) = tracked
+            .iter()
+            .chain(untracked.iter())
+            .find(|candidate| dirty_paths.iter().any(|open| open.ends_with(candidate)))
+        {
+            let name = unsaved
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| unsaved.display().to_string());
+            return Outcome::Message(format!(
+                "{name} has unsaved changes in the editor; save or revert it first"
+            ));
+        }
+
+        let question = format!(
+            "discard {} unstaged change{} and delete {} untracked file{}? this cannot be recovered",
+            tracked.len(),
+            if tracked.len() == 1 { "" } else { "s" },
+            untracked.len(),
+            if untracked.len() == 1 { "" } else { "s" },
+        );
+        self.pending_discard = Some(deco_scm::Operation::DiscardAll { tracked, untracked });
+        self.prompt = Some(Prompt::seeded(PromptKind::ConfirmDiscard, String::new()));
+        self.status = Some(question);
+        self.refresh_context();
+        Outcome::Handled
+    }
+
     /// `git.clean`: ask before throwing away the selected file's changes.
     ///
     /// Only unstaged changes and untracked files can be discarded, as in VS
@@ -5846,7 +6084,9 @@ impl Session {
             }
             // The working tree changed under any open copy of the file, so
             // open files are read again, as after a checkout.
-            deco_scm::Operation::Discard { .. } => self.checkout_completed = true,
+            deco_scm::Operation::Discard { .. } | deco_scm::Operation::DiscardAll { .. } => {
+                self.checkout_completed = true
+            }
             _ => {}
         }
         self.scm_changed();
@@ -6450,6 +6690,268 @@ impl Session {
     fn relayout(&mut self) {
         let (width, height) = (self.view.width, self.view.height);
         self.lay_out(width, height);
+    }
+
+    /// Whether Zen Mode is currently active.
+    pub fn in_zen_mode(&self) -> bool {
+        self.zen_restore.is_some()
+    }
+
+    /// `workbench.action.toggleZenMode`: hides side bar and panel to focus the
+    /// editor, restoring their previous visibility on exit.
+    fn toggle_zen_mode(&mut self) -> Outcome {
+        let message = if let Some((was_side_bar, was_panel)) = self.zen_restore.take() {
+            self.side_bar = was_side_bar;
+            self.panel = was_panel;
+            "Zen Mode off"
+        } else {
+            self.zen_restore = Some((self.side_bar, self.panel));
+            self.side_bar = false;
+            self.panel = false;
+            self.focus = Focus::Editor;
+            "Zen Mode on — ctrl+k z to restore chrome"
+        };
+        let (width, height) = self.screen;
+        self.resize(width, height);
+        self.refresh_context();
+        Outcome::Message(message.to_owned())
+    }
+
+    /// Font-size zoom offset in steps (`0` is 100%).
+    pub fn zoom_level(&self) -> i8 {
+        self.zoom_level
+    }
+
+    /// Adjusts or resets the session zoom level (`-8..=16`).
+    fn adjust_zoom(&mut self, delta: Option<i8>) -> Outcome {
+        self.zoom_level = match delta {
+            Some(step) => self.zoom_level.saturating_add(step).clamp(-8, 16),
+            None => 0,
+        };
+        let percent = (100.0 * 1.1_f32.powi(i32::from(self.zoom_level))).round() as i32;
+        if self.zoom_level == 0 {
+            Outcome::Message("Zoom: 100%".to_owned())
+        } else {
+            Outcome::Message(format!("Zoom: {:+} ({percent}%)", self.zoom_level))
+        }
+    }
+
+    /// `workbench.action.editor.changeEOL`: offers `LF` and `CRLF`.
+    fn offer_eol(&mut self) -> Outcome {
+        let current = self.document.buffer.line_ending();
+        let entries = vec![
+            crate::commands::PaletteEntry::new("lf", "LF").with_detail(
+                if current == deco_core::LineEnding::Lf {
+                    "\\n (current)"
+                } else {
+                    "\\n"
+                },
+            ),
+            crate::commands::PaletteEntry::new("crlf", "CRLF").with_detail(
+                if current == deco_core::LineEnding::Crlf {
+                    "\\r\\n (current)"
+                } else {
+                    "\\r\\n"
+                },
+            ),
+        ];
+        let mut prompt = Prompt::list(PromptKind::EndOfLine, entries);
+        prompt.select_id(match current {
+            deco_core::LineEnding::Lf => "lf",
+            deco_core::LineEnding::Crlf => "crlf",
+        });
+        self.prompt = Some(prompt);
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    fn set_line_ending(&mut self, ending: deco_core::LineEnding) -> Outcome {
+        if self.document.buffer.line_ending() != ending {
+            self.document.buffer.set_line_ending(ending);
+            self.document.dirty = true;
+            self.refresh_context();
+        }
+        let label = match ending {
+            deco_core::LineEnding::Lf => "LF",
+            deco_core::LineEnding::Crlf => "CRLF",
+        };
+        Outcome::Message(format!("End of line sequence: {label}"))
+    }
+
+    /// Attempts to expand a user snippet matching the prefix immediately before
+    /// the caret when `editor.tabCompletion` is `"on"` or `"onlySnippets"`.
+    fn try_tab_snippet_completion(&mut self, now_ms: u64) -> Option<Outcome> {
+        if self.view.selections.len() != 1 || !self.view.selections.primary().is_empty() {
+            return None;
+        }
+        let caret = self
+            .document
+            .buffer
+            .clamp_position(self.view.selections.primary().active);
+        if caret.character == 0 {
+            return None;
+        }
+        let line = self
+            .document
+            .buffer
+            .line_content(caret.line as usize)
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        let mut utf16 = 0u32;
+        let mut byte_end = 0usize;
+        for (idx, ch) in line.char_indices() {
+            if utf16 >= caret.character {
+                break;
+            }
+            utf16 += ch.len_utf16() as u32;
+            byte_end = idx + ch.len_utf8();
+        }
+        let before = &line[..byte_end];
+        if before.is_empty() {
+            return None;
+        }
+
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let language = self.document.language_id.as_deref();
+        let mut best_prefix = "";
+        let mut matched_indices: Vec<usize> = Vec::new();
+
+        for (index, snippet) in self.snippets.iter().enumerate() {
+            if !snippet.applies_to(language) {
+                continue;
+            }
+            for prefix in &snippet.prefixes {
+                if prefix.is_empty() || !before.ends_with(prefix.as_str()) {
+                    continue;
+                }
+                let boundary_at = before.len() - prefix.len();
+                if prefix.chars().next().is_some_and(is_word)
+                    && before[..boundary_at]
+                        .chars()
+                        .next_back()
+                        .is_some_and(is_word)
+                {
+                    continue;
+                }
+                if prefix.len() > best_prefix.len() {
+                    best_prefix = prefix.as_str();
+                    matched_indices.clear();
+                    matched_indices.push(index);
+                } else if prefix == best_prefix && !matched_indices.contains(&index) {
+                    matched_indices.push(index);
+                }
+            }
+        }
+
+        if matched_indices.is_empty() {
+            return None;
+        }
+
+        let prefix_utf16 = utf16_len(best_prefix);
+        let range = deco_core::Range::new(
+            deco_core::Position::new(caret.line, caret.character.saturating_sub(prefix_utf16)),
+            caret,
+        );
+        self.view.selections =
+            deco_core::SelectionSet::single(deco_core::Selection::new(range.start, range.end));
+
+        if matched_indices.len() == 1 {
+            let snippet = self.snippets[matched_indices[0]].clone();
+            return Some(self.insert_user_snippet(&snippet.body, &snippet.name, now_ms));
+        }
+
+        let entries: Vec<_> = matched_indices
+            .into_iter()
+            .map(|at| {
+                let snippet = &self.snippets[at];
+                let detail = snippet
+                    .description
+                    .clone()
+                    .unwrap_or_else(|| snippet.prefixes.join(", "));
+                crate::commands::PaletteEntry::new(&at.to_string(), &snippet.name)
+                    .with_detail(&detail)
+            })
+            .collect();
+        self.prompt = Some(Prompt::list(PromptKind::Snippets, entries));
+        self.refresh_context();
+        Some(Outcome::Handled)
+    }
+
+    /// `workbench.action.closeOtherEditors`: closes all clean background tabs,
+    /// keeping any unsaved background tabs untouched.
+    fn close_other_tabs(&mut self) -> Outcome {
+        let before = self.left.len() + self.right.len();
+        self.left.retain(|tab| tab.document.dirty);
+        self.right.retain(|tab| tab.document.dirty);
+        let kept_dirty = self.left.len() + self.right.len();
+        let closed = before.saturating_sub(kept_dirty);
+        self.relayout();
+        self.refresh_context();
+        if kept_dirty > 0 {
+            Outcome::Message(format!(
+                "closed {closed} tab{}; kept {kept_dirty} with unsaved changes",
+                if closed == 1 { "" } else { "s" }
+            ))
+        } else {
+            Outcome::Handled
+        }
+    }
+
+    /// `workbench.action.closeSavedEditors`: closes every clean tab, including
+    /// the active one if clean.
+    fn close_saved_tabs(&mut self) -> Outcome {
+        self.left.retain(|tab| tab.document.dirty);
+        self.right.retain(|tab| tab.document.dirty);
+        if !self.document.dirty {
+            return self.close_active_tab();
+        }
+        self.relayout();
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// `workbench.action.closeAllEditors`: closes all clean tabs and reports any
+    /// unsaved tabs that remain open.
+    fn close_all_tabs(&mut self) -> Outcome {
+        self.left.retain(|tab| tab.document.dirty);
+        self.right.retain(|tab| tab.document.dirty);
+        if !self.document.dirty {
+            let _ = self.close_active_tab();
+        }
+        let dirty_count = self.documents().filter(|doc| doc.dirty).count();
+        self.relayout();
+        self.refresh_context();
+        if dirty_count > 0 {
+            Outcome::Message(format!(
+                "kept {dirty_count} tab{} with unsaved changes — save or revert first",
+                if dirty_count == 1 { "" } else { "s" }
+            ))
+        } else {
+            Outcome::Handled
+        }
+    }
+
+    /// `copyFilePath` / `copyRelativeFilePath`: writes the active document's
+    /// path to the clipboard.
+    fn copy_active_path(&mut self, relative: bool) -> Outcome {
+        let Some(path) = self.document.path.as_deref() else {
+            return Outcome::Message("this document has no file path yet".to_owned());
+        };
+        let text = if relative {
+            let root = self
+                .explorer
+                .as_ref()
+                .map(crate::Explorer::root)
+                .or(self.repository_root.as_deref());
+            match root.and_then(|r| path.strip_prefix(r).ok()) {
+                Some(stripped) => stripped.to_string_lossy().into_owned(),
+                None => path.to_string_lossy().into_owned(),
+            }
+        } else {
+            path.to_string_lossy().into_owned()
+        };
+        self.clipboard.write(&text);
+        Outcome::Message(format!("Copied {text}"))
     }
 }
 
@@ -13181,10 +13683,13 @@ mod tests {
     fn an_unimplemented_command_says_which_feature_it_is() {
         let mut s = searchable("x\n");
         assert_eq!(
-            s.run("workbench.action.toggleZenMode", None, 0),
-            Outcome::Message("Zen Mode is not implemented yet".to_owned())
+            s.run("workbench.action.files.openFolder", None, 0),
+            Outcome::Message("Open Folder is not implemented yet".to_owned())
         );
-        assert_eq!(s.status.as_deref(), Some("Zen Mode is not implemented yet"));
+        assert_eq!(
+            s.status.as_deref(),
+            Some("Open Folder is not implemented yet")
+        );
     }
 
     #[test]
@@ -13825,5 +14330,155 @@ mod tests {
         s.open(PathBuf::from("/w/b.txt"), "nothing here\n");
         assert!(s.find.matches().is_empty());
         assert_eq!(s.find.query(), "foo");
+    }
+
+    #[test]
+    fn zen_mode_hides_chrome_and_restores_previous_visibility() {
+        let mut s = session();
+        s.resize(120, 40);
+        s.run("workbench.action.toggleSidebarVisibility", None, 0);
+        s.run("workbench.action.togglePanel", None, 0);
+        assert!(s.regions().side_bar.is_some());
+        assert!(s.regions().panel.is_some());
+
+        s.run("workbench.action.toggleZenMode", None, 0);
+        assert!(s.in_zen_mode());
+        assert!(s.regions().side_bar.is_none());
+        assert!(s.regions().panel.is_none());
+
+        s.run("workbench.action.toggleZenMode", None, 0);
+        assert!(!s.in_zen_mode());
+        assert!(s.regions().side_bar.is_some());
+        assert!(s.regions().panel.is_some());
+    }
+
+    #[test]
+    fn zoom_commands_adjust_and_reset_zoom_level() {
+        let mut s = session();
+        assert_eq!(s.zoom_level(), 0);
+        s.run("workbench.action.zoomIn", None, 0);
+        s.run("workbench.action.zoomIn", None, 0);
+        assert_eq!(s.zoom_level(), 2);
+        s.run("workbench.action.zoomOut", None, 0);
+        assert_eq!(s.zoom_level(), 1);
+        s.run("workbench.action.zoomReset", None, 0);
+        assert_eq!(s.zoom_level(), 0);
+    }
+
+    #[test]
+    fn tab_completion_expands_matching_user_snippet_prefix() {
+        let mut settings = Settings::with_defaults();
+        settings
+            .load_layer(Scope::User, r#"{"editor.tabCompletion": "onlySnippets"}"#)
+            .unwrap();
+        let mut s = Session::new(settings, None, Platform::Linux);
+        s.open(PathBuf::from("/w/main.rs"), "main");
+        s.snippets = vec![user_snippet(
+            "Main",
+            "fn main() {\n    $0\n}",
+            Some(&["rust"]),
+        )];
+        s.view.selections = deco_core::SelectionSet::caret(Position::new(0, 4));
+
+        press(&mut s, "tab");
+        assert_eq!(s.document.buffer.text(), "fn main() {\n    \n}");
+        assert_eq!(s.view.selections.primary().active, Position::new(1, 4));
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_setting_applies_to_buffer_and_saved_bytes() {
+        let mut settings = Settings::with_defaults();
+        settings
+            .load_layer(
+                Scope::User,
+                r#"{"files.trimTrailingWhitespace": true, "files.insertFinalNewline": true}"#,
+            )
+            .unwrap();
+        let mut s = Session::new(settings, None, Platform::Linux);
+        s.open(PathBuf::from("/w/a.rs"), "let a = 1;   \nlet b = 2;\t");
+        s.prepare_save(100);
+        assert_eq!(s.document.buffer.text(), "let a = 1;\nlet b = 2;");
+        assert_eq!(s.save_contents(), "let a = 1;\nlet b = 2;\n");
+    }
+
+    #[test]
+    fn quick_open_accepts_line_and_column_suffix_and_eol_picker_updates_line_ending() {
+        let mut s = session();
+        s.open(PathBuf::from("/w/src/lib.rs"), "one\ntwo\nthree\n");
+        s.offer_files(vec![crate::commands::PaletteEntry::new(
+            "/w/src/lib.rs",
+            "src/lib.rs",
+        )]);
+        for c in "lib.rs:3:2".chars() {
+            press(&mut s, &c.to_string());
+        }
+        assert_eq!(
+            press(&mut s, "enter"),
+            Outcome::OpenFile {
+                path: PathBuf::from("/w/src/lib.rs"),
+                at: Some(Position::new(2, 1)),
+            }
+        );
+
+        s.run("workbench.action.editor.changeEOL", None, 0);
+        press(&mut s, "down");
+        press(&mut s, "enter");
+        assert_eq!(s.document.buffer.line_ending(), deco_core::LineEnding::Crlf);
+        assert!(s.document.dirty);
+    }
+
+    #[test]
+    fn git_unstage_all_and_discard_all_require_confirm_and_respect_dirty_buffers() {
+        let mut s = session();
+        let parsed = deco_scm::parse(
+            "# branch.oid 1c9d4e5\0# branch.head main\0\
+             1 M. N... 100644 100644 100644 aaaaaaa bbbbbbb staged.rs\0\
+             1 .M N... 100644 100644 100644 aaaaaaa bbbbbbb edit.rs\0\
+             ? new.rs\0",
+        )
+        .unwrap();
+        s.fill_scm(Some(parsed));
+
+        assert_eq!(
+            s.run("git.unstageAll", None, 0),
+            Outcome::GitOperation(deco_scm::Operation::UnstageAll)
+        );
+
+        s.run("git.cleanAll", None, 0);
+        assert_eq!(
+            s.prompt.as_ref().map(Prompt::kind),
+            Some(PromptKind::ConfirmDiscard)
+        );
+        press(&mut s, "y");
+        assert_eq!(
+            press(&mut s, "enter"),
+            Outcome::GitOperation(deco_scm::Operation::DiscardAll {
+                tracked: vec![PathBuf::from("edit.rs")],
+                untracked: vec![PathBuf::from("new.rs")],
+            })
+        );
+    }
+
+    #[test]
+    fn tab_closing_commands_and_copy_path_preserve_dirty_tabs() {
+        let mut s = session();
+        s.set_workspace_root("/w");
+        s.open(PathBuf::from("/w/src/a.rs"), "a\n");
+        s.open(PathBuf::from("/w/src/b.rs"), "b\n");
+        s.run("type", Some(&json!({"text": "!"})), 0);
+        s.open(PathBuf::from("/w/src/c.rs"), "c\n");
+
+        s.run("copyRelativeFilePath", None, 0);
+        assert_eq!(s.clipboard.read(), "src/c.rs");
+
+        // Middle-click equivalent on dirty tab 1 refuses; on clean tab 0 closes it.
+        assert!(matches!(s.close_tab_at(1), Outcome::Message(_)));
+        assert_eq!(s.tab_count(), 3);
+        assert_eq!(s.close_tab_at(0), Outcome::Handled);
+        assert_eq!(s.tab_count(), 2);
+
+        // Close other editors keeps the dirty background tab.
+        s.run("workbench.action.closeOtherEditors", None, 0);
+        assert_eq!(s.tab_count(), 2);
     }
 }

@@ -46,6 +46,10 @@ pub struct DecoSection {
     /// The capabilities the extension asks for.
     #[serde(default)]
     pub capabilities: Vec<Capability>,
+    /// Whether the extension implements AI / chat features controlled by
+    /// `chat.disableAIFeatures`.
+    #[serde(default)]
+    pub ai: bool,
 }
 
 /// The `contributes` block.
@@ -71,6 +75,21 @@ pub struct Contributes {
     /// open-ended and deco only needs the defaults out of it.
     #[serde(default)]
     pub configuration: Option<Value>,
+    /// Chat participants registered by VS Code AI extensions.
+    #[serde(default)]
+    pub chat_participants: Vec<Value>,
+    /// Language model providers registered by VS Code AI extensions.
+    #[serde(default)]
+    pub language_models: Vec<Value>,
+    /// Language model tools registered by VS Code AI extensions.
+    #[serde(default)]
+    pub language_model_tools: Vec<Value>,
+    /// Inline completion providers declared in `contributes`.
+    #[serde(default)]
+    pub inline_completions: Vec<Value>,
+    /// Chat welcome views declared by VS Code AI extensions.
+    #[serde(default)]
+    pub chat_views_welcome: Vec<Value>,
 }
 
 /// A `contributes.commands` entry.
@@ -199,6 +218,17 @@ impl Manifest {
     pub fn has_code(&self) -> bool {
         self.main.is_some()
     }
+
+    /// Whether this extension provides AI or chat features governed by
+    /// `chat.disableAIFeatures`.
+    pub fn is_ai(&self) -> bool {
+        self.deco.as_ref().is_some_and(|section| section.ai)
+            || !self.contributes.chat_participants.is_empty()
+            || !self.contributes.language_models.is_empty()
+            || !self.contributes.language_model_tools.is_empty()
+            || !self.contributes.inline_completions.is_empty()
+            || !self.contributes.chat_views_welcome.is_empty()
+    }
 }
 
 #[cfg(test)]
@@ -318,5 +348,27 @@ mod tests {
             Manifest::parse("{ nope"),
             Err(ManifestError::Parse(_))
         ));
+    }
+
+    #[test]
+    fn ai_extensions_are_identified_from_deco_flag_or_ai_contributions() {
+        let plain = Manifest::parse(FULL).unwrap();
+        assert!(!plain.is_ai());
+
+        let deco_flagged =
+            Manifest::parse(r#"{"name": "assistant", "deco": {"ai": true}}"#).unwrap();
+        assert!(deco_flagged.is_ai());
+
+        let chat_ext = Manifest::parse(
+            r#"{"name": "chat", "contributes": {"chatParticipants": [{"id": "acme.chat"}]}}"#,
+        )
+        .unwrap();
+        assert!(chat_ext.is_ai());
+
+        let lm_ext = Manifest::parse(
+            r#"{"name": "lm", "contributes": {"languageModelTools": [{"name": "search"}]}}"#,
+        )
+        .unwrap();
+        assert!(lm_ext.is_ai());
     }
 }

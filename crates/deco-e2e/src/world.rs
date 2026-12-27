@@ -500,7 +500,7 @@ impl Scenario {
         self.size
     }
 
-    fn deco_paths(&self) -> ConfigPaths {
+    pub(crate) fn deco_paths(&self) -> ConfigPaths {
         ConfigPaths::deco(&self.boot().env, self.layout).expect("a config directory")
     }
 

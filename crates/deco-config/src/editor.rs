@@ -219,6 +219,18 @@ pub enum EolSetting {
     Crlf,
 }
 
+/// `editor.tabCompletion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TabCompletion {
+    /// Tab inserts indentation or advances active snippet stops only.
+    #[default]
+    Off,
+    /// Tab expands a matching snippet prefix at the cursor.
+    On,
+    /// Tab expands matching user snippets only.
+    OnlySnippets,
+}
+
 /// Settings the editor core and both frontends consult.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorSettings {
@@ -242,6 +254,8 @@ pub struct EditorSettings {
     pub auto_indent: AutoIndent,
     /// `editor.trimAutoWhitespace`.
     pub trim_auto_whitespace: bool,
+    /// `editor.tabCompletion`.
+    pub tab_completion: TabCompletion,
     /// `editor.renderControlCharacters`.
     pub render_control_characters: bool,
     /// `editor.unicodeHighlight.invisibleCharacters`.
@@ -337,6 +351,11 @@ impl EditorSettings {
                 .filter(|value| deco_encoding::Encoding::from_setting(value).is_none())
                 .map(str::to_owned),
             trim_auto_whitespace: s.get_bool("editor.trimAutoWhitespace", l).unwrap_or(true),
+            tab_completion: match s.get_str("editor.tabCompletion", l) {
+                Some("on") => TabCompletion::On,
+                Some("onlySnippets") => TabCompletion::OnlySnippets,
+                _ => TabCompletion::Off,
+            },
             auto_indent: match s.get_str("editor.autoIndent", l) {
                 Some("none") => AutoIndent::None,
                 Some("keep") => AutoIndent::Keep,

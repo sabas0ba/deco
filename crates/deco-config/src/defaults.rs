@@ -70,7 +70,10 @@ pub const DEFAULT_SETTINGS_JSONC: &str = r#"{
     // --- Remote ---------------------------------------------------------
     "remote.autoForwardPorts": false,
     "remote.downloadServerOnRemote": true,
-    "remote.connectionTimeoutMs": 20000
+    "remote.connectionTimeoutMs": 20000,
+
+    // --- Chat / AI ------------------------------------------------------
+    "chat.disableAIFeatures": false
 }"#;
 
 /// Parses [`DEFAULT_SETTINGS_JSONC`] into a settings map.
@@ -104,6 +107,7 @@ mod tests {
             "files.eol",
             "workbench.colorTheme",
             "extensions.permissions.default",
+            "chat.disableAIFeatures",
         ] {
             assert!(map.contains_key(key), "missing default for {key}");
         }

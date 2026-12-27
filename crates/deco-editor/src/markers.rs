@@ -101,6 +101,15 @@ impl Markers {
         self.selected = self.len().saturating_sub(1);
     }
 
+    /// Moves the selection by `rows` clamped to the list bounds, for wheel scrolling.
+    pub fn move_by(&mut self, rows: isize) {
+        if self.is_empty() {
+            return;
+        }
+        let max = self.len() - 1;
+        self.selected = (self.selected as isize + rows).clamp(0, max as isize) as usize;
+    }
+
     /// Keeps the selection on a row after the list shrinks.
     fn clamp(&mut self) {
         self.selected = self.selected.min(self.len().saturating_sub(1));
