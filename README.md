@@ -76,18 +76,18 @@ $ nix-shell --run "cargo xtask ci"
 
 | ページ | 内容 |
 | --- | --- |
-| [テキスト編集](docs/editing.md) | カーソル移動、行・ブロックコメント、自動インデント、マルチカーソル、折り返し、テキスト変換、undo |
+| [テキスト編集](docs/editing.md) | カーソル移動、括弧ジャンプ・自動囲み、行・ブロックコメント、自動インデント、マルチカーソル、折り返し、テキスト変換、undo |
 | [タブと分割](docs/tabs.md) | 複数ドキュメント管理、preview、一括保存・クローズ、外部変更検知、画面分割 |
-| [画面領域 (Chrome)](docs/chrome.md) | side bar・panel・Zen Mode (`ctrl+k z`) のレイアウト計算とフォーカス制御 |
-| [統合ターミナル](docs/terminal.md) | `` ctrl+` ``、プロファイル設定、キー振り分け、VT パーサと疑似端末 |
-| [ファイルツリー](docs/files.md) | workspace の遅延走査、ファイル作成・改名・削除、ツリー専用 undo |
+| [画面領域 (Chrome)](docs/chrome.md) | side bar・panel (Terminal / Problems / Output)・Zen Mode (`ctrl+k z`) のレイアウト計算とフォーカス制御 |
+| [統合ターミナル](docs/terminal.md) | `` ctrl+` ``、複数タブ切替、タスクランナー (`tasks.json`)、プロファイル設定、VT パーサと疑似端末 |
+| [ファイルツリー](docs/files.md) | workspace の遅延走査、動的 workspace 切替 (`ctrl+k ctrl+o`)、ファイル作成・改名・削除、ツリー専用 undo |
 | [Git 連携](docs/git.md) | status bar 表示、gutter 差分記号、side-by-side diff、stage・unstage・discard・commit・branch 切替 |
 | [シンタックスハイライト](docs/highlighting.md) | TextMate scope 互換 lexer、対応 23 言語、言語モード切替 |
 | [検索と置換](docs/find-and-replace.md) | `ctrl+f`、`ctrl+h`、`F3`、正規表現、workspace 横断一括置換 (`ctrl+shift+h`) |
-| [コマンドとナビゲーション](docs/commands.md) | コマンドパレット、Quick Open (`file:line:col` 対応)、シンボル移動、全文検索、行移動 |
-| [Language Server (LSP)](docs/language-servers.md) | 診断、hover、定義・参照移動、補完、シンボル、semantic tokens、整形、rename、code action |
+| [コマンドとナビゲーション](docs/commands.md) | コマンドパレット、Quick Open (`>` / `@` / `file:line:col` 対応)、フォルダ切替、タスク実行、全文検索、行移動 |
+| [Language Server (LSP)](docs/language-servers.md) | 診断、hover、定義・参照移動、補完、シンボル、出現箇所強調、semantic tokens、整形、prepareRename・rename、code action |
 | [スニペット](docs/snippets.md) | プレースホルダ、変数、正規表現変換、ユーザースニペット、Tab 補完 |
-| [マウス操作](docs/mouse.md) | テキスト・タブ・ツリー・panel・ターミナル・prompt でのクリック、中クリック、ドラッグ、ホイール操作 |
+| [マウス操作](docs/mouse.md) | `alt+click` マルチカーソル、テキスト・タブ・ツリー・panel・ターミナルタブ・prompt でのクリック、中クリック、ドラッグ、ホイール操作 |
 | [設定とテーマ](docs/configuration.md) | `settings.json`、`keybindings.json`、文字エンコーディング、テーマ、設定ホットリロード |
 | [拡張機能とサンドボックス](docs/extensions.md) | 4 層隔離、capability broker、権限管理、`chat.disableAIFeatures` |
 | [リモート開発](docs/remote.md) | SSH・コンテナ・WSL 接続、リモートサーバの境界制限、ポート転送 |
@@ -125,15 +125,15 @@ lexer は編集された最小行から再開し、折り返しと描画は表�
 | コマンド識別子 | 実装済みコマンドはすべて VS Code と同一の識別子を使用 |
 | コード拡張機能 (`main`) | コマンドパレットから選択時にサンドボックス化された Node ホストを起動。コマンド登録、メッセージ・status bar 表示、`workspace.fs`、`workspace.applyEdit` に対応し、未実装 API は明示的に拒否。`chat.disableAIFeatures` および `extensions.host.*` に対応。[詳細](docs/extensions.md) |
 | リモート開発 (SSH / Container / WSL) | `--remote ssh-remote+host` によるリモート編集・保存、`--remote-install` / `--remote-install-download` によるバイナリ配備、`--forward` ポート転送、リモート側での LSP・Git・統合ターミナル・全文検索、`machine-settings.json` (`remote` スコープ) に対応。拡張機能ホストのみローカル実行。[詳細](docs/remote.md) |
-| Language Server (LSP) | 診断 (`F8` / `ctrl+shift+m`)、hover (`ctrl+k ctrl+i`)、定義移動 (`F12`)、参照 (`shift+f12`)、補完 (`ctrl+space`)、シンボル (`ctrl+shift+o`)、semantic tokens、整形 (`ctrl+shift+i`)、rename (`F2`)、code action (`ctrl+.`) に対応 |
+| Language Server (LSP) | 診断 (`F8` / `ctrl+shift+m`)、hover (`ctrl+k ctrl+i`)、定義移動 (`F12`)、参照 (`shift+f12`)、補完 (`ctrl+space`)、シンボル (`ctrl+shift+o`)、`documentHighlight`、semantic tokens、整形 (`ctrl+shift+i`)、`prepareRename`・rename (`F2`)、code action (`ctrl+.`) に対応 |
 | スニペット (`*.code-snippets`, `editor.tabCompletion`) | タブストップ、ミラー編集、ネスト、選択肢、正規表現変換、全 VS Code 変数、LSP 補完・`Insert Snippet`・`Tab` 展開に対応。[詳細](docs/snippets.md) |
 | 検索と置換 (`ctrl+f`, `ctrl+h`, `ctrl+shift+f`, `ctrl+shift+h`) | リテラル・正規表現 (`alt+r`) 検索、キャプチャグループ置換、1 回の undo で戻せる workspace 横断置換に対応 |
-| ナビゲーション (`ctrl+shift+p`, `ctrl+p`, `ctrl+g`, `-g`) | コマンドパレット、Quick Open (`file:line:col` / `:line` 対応)、行・列ジャンプ、CLI `-g file:line:col`・`--workspace <DIR>` に対応 |
-| 画面領域・Zen Mode・ズーム (`ctrl+b`, `ctrl+j`, `ctrl+k z`, `ctrl+=`/`-`/`0`) | side bar (Explorer / Source Control)、panel (Terminal / Problems)、Zen Mode、GUI フォントズームに対応。[詳細](docs/chrome.md) |
-| ファイルツリー (`ctrl+shift+e`, `explorer.newFile` ほか) | ディレクトリの遅延展開、`files.exclude` 適用、新規作成・改名・削除、ツリー専用 undo、リモート接続先での操作に対応。[詳細](docs/files.md) |
+| ナビゲーション (`ctrl+shift+p`, `ctrl+p`, `ctrl+k ctrl+o`, `ctrl+g`, `-g`) | コマンドパレット、Quick Open (`>` コマンド遷移 / `@` シンボル遷移 / `file:line:col` / `:line` 対応)、動的 workspace 切替 (`openFolder`)、行・列ジャンプ、CLI `-g file:line:col`・`--workspace <DIR>` に対応 |
+| 画面領域・Zen Mode・ズーム (`ctrl+b`, `ctrl+j`, `ctrl+shift+u`, `ctrl+k z`, `ctrl+=`/`-`/`0`) | side bar (Explorer / Source Control)、panel (Terminal / Problems / Output)、Zen Mode、GUI フォントズームに対応。[詳細](docs/chrome.md) |
+| ファイルツリー (`ctrl+shift+e`, `explorer.newFile` ほか) | ディレクトリの遅延展開、`files.exclude` 適用、新規作成・改名・削除、ツリー専用 undo、動的 workspace 切替、リモート接続先での操作に対応。[詳細](docs/files.md) |
 | Git (`ctrl+shift+g`, `git.stage`, `git.unstageAll`, `git.cleanAll`, `git.commit`, `git.checkout`) | status bar の branch・変更数表示、バッファ連動 gutter 差分記号、side-by-side diff、個別・一括 stage / unstage / 確認付き discard、commit、事前検査付きローカル branch 切替に対応（リモート接続対応、ネットワーク通信操作は対象外）。[詳細](docs/git.md) |
-| 統合ターミナル (`` ctrl+` ``, `terminal.integrated.profiles.*`) | TUI / GUI 両対応、複数ターミナル切替、リモートシェル実行、マウス選択・プログラムへのマウス転送に対応。[詳細](docs/terminal.md) |
-| 折り返し・インデント検出・自動括弧・自動インデント | `editor.wordWrap` (`alt+z`)、`editor.detectIndentation`、`editor.autoClosingBrackets`、`editor.autoIndent`、`editor.trimAutoWhitespace`、`files.trimTrailingWhitespace`、`changeEOL` に対応 |
+| 統合ターミナル・タスクランナー (`` ctrl+` ``, `ctrl+shift+b`, `tasks.json`) | TUI / GUI 両対応、複数ターミナルのヘッダタブ切替・中クリック終了、リモートシェル実行、`.deco/tasks.json` / `.vscode/tasks.json` 実行と標準 problem matcher (`$rustc`, `$tsc`, `$gcc`, `$go`) 診断連携に対応。[詳細](docs/terminal.md) |
+| 折り返し・括弧操作・自動補完・自動インデント | `editor.wordWrap` (`alt+z`)、`editor.detectIndentation`、`jumpToBracket` (`ctrl+shift+\`)、`selectToBracket`、`editor.autoClosingBrackets`、`editor.autoSurround`、`editor.autoClosingDelete`、`editor.autoIndent`、`editor.trimAutoWhitespace`、`files.trimTrailingWhitespace`、`changeEOL` に対応 |
 | 文字エンコーディング (`files.encoding`) | UTF-8、UTF-8 BOM、UTF-16LE/BE、Windows-1252、ISO-8859-1、Shift_JIS、EUC-JP の読み書きとエンコーディング再読込・変換保存に対応（ローカルのみ）。[詳細](docs/configuration.md#文字エンコーディング) |
 | 自動保存・外部変更検知・クリップボード | `files.autoSave` (`off` / `afterDelay`)、外部プログラムによる変更の自動再読込と上書き保護、OSC 52 システムクリップボード連携（TUI）に対応 |
 | 制御文字・不可視文字保護 | 端末制御文字および双方向制御文字 (Trojan Source 対策)・ゼロ幅文字を代替記号で描画し、生バイトを端末へ送出しない |
@@ -197,12 +197,12 @@ shell.nix         Nix 開発シェル定義
 
 ## 未実装機能と現在の制約
 
-タスクランナー、テストランナー、自己更新、DAP デバッガなどの大型機能は [Roadmap](docs/roadmap.md) に計画を記載しています。現行実装の主な制約は以下のとおりです。
+テストエクスプローラ UI、自己更新、DAP デバッガなどの大型機能は [Roadmap](docs/roadmap.md) に計画を記載しています。現行実装の主な制約は以下のとおりです。
 
 - **Git のネットワーク操作**: 認証情報を扱う `push`、`pull`、`fetch` は実装していません。
-- **ファイルツリーのドラッグ移動と複数 workspace**: ドラッグ＆ドロップによる別ディレクトリへの移動、および起動後の `openFolder` / 複数 workspace 切替は未実装です。
-- **panel の Output ビューとターミナル分割**: panel は統合ターミナルと Problems ビューを提供します。Output ビューおよび複数ターミナルのタブバー・画面分割表示は未実装です。
-- **LSP の同期対象**: LSP サーバとリアルタイム同期するのはアクティブなドキュメントのみです。`codeLens`、`inlayHint`、`documentHighlight`、`prepareRename` は未対応です。
+- **ファイルツリーのドラッグ移動と複数 workspace 同時保持**: ドラッグ＆ドロップによる別ディレクトリへの移動、および複数 workspace の同時保持（起動後の単一 workspace 切替 `ctrl+k ctrl+o` は実装済み）は未実装です。
+- **ターミナルの画面分割と境界ドラッグリサイズ**: panel は統合ターミナル（複数ターミナルのタブ切替対応）、Problems ビュー、Output ビュー (`ctrl+shift+u`) を提供します。複数ターミナルの横並び分割表示およびマウスドラッグによる境界線リサイズは未実装です。
+- **LSP の同期対象**: LSP サーバとリアルタイム同期するのはアクティブなドキュメントのみです。`codeLens` および `inlayHint` は未対応です。
 - **拡張機能 API とリモートホスト**: 拡張機能はコマンド実行時のみ起動し、`onLanguage` / `onStartupFinished` による自動起動、エディタ状態参照、Quick Pick、Tree View、Webview、ならびに `process`・`network`・`env`・`clipboard`・`secrets`・`openExternal` の実処理は未接続です。またリモートセッション時も拡張機能ホスト自体はローカルで動作します。
 - **全文検索の結果ビュー**: `ctrl+shift+f` の検索結果は永続パネルではなくピッカー一覧として表示されます。正規表現は Rust `regex` crate の構文に従い、先読み・後読み・後方参照は非対応です。
 - **GPU フロントエンドの制限**: システムクリップボード連携（コピーはエディタ内保持）、スクロールバー、ミニマップは未実装です。

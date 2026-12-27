@@ -40,11 +40,12 @@
 
 `ctrl+space` またはサーバ指定のトリガ文字（`.` や `::` など）で補完リストを開きます。追加入力するとドキュメントへの文字挿入と同時にクライアント側で即座に候補を絞り込み、前方一致・大文字小文字非依存前方一致・部分列一致の順で最良候補を選択します。左端の記号は項目種別（`f` 関数、`v` 値、`t` 型、`m` モジュール、`k` キーワード、`s` スニペット、`·` その他）を表します。`snippetSupport: true` を宣言しており、プレースホルダ付きの補完項目や[ユーザースニペット](snippets.md)も同一リストから展開できます。
 
-## 定義ジャンプ (`F12`)・参照検索 (`shift+f12`)・シンボル一覧 (`ctrl+shift+o`)
+## 定義ジャンプ (`F12`)・参照検索 (`shift+f12`)・シンボル一覧 (`ctrl+shift+o`)・出現箇所強調
 
 - **定義移動 (`F12` / `editor.action.revealDefinition`)**: 単一候補なら該当ファイル（別ファイルなら新規または既存タブ）へ直接移動し、複数候補が返った場合はピッカー一覧で選択できます。
 - **参照検索 (`shift+f12` / `editor.action.goToReferences`)**: シンボルの全参照箇所を `path:line: 行テキスト` 形式で一覧表示します。未保存のタブ内にある参照箇所はディスクではなく現在の編集バッファから行テキストを取得します。
-- **ドキュメントシンボル (`ctrl+shift+o` / `workbench.action.gotoSymbol`)**: ネスト構造の `DocumentSymbol[]` とフラットな `SymbolInformation[]` の双方に対応し、コメント全体 (`range`) ではなく識別子位置 (`selectionRange`) にジャンプします。
+- **ドキュメントシンボル (`ctrl+shift+o` / `workbench.action.gotoSymbol`)**: ネスト構造の `DocumentSymbol[]` とフラットな `SymbolInformation[]` の双方に対応し、コメント全体 (`range`) ではなく識別子位置 (`selectionRange`) にジャンプします。Quick Open (`ctrl+p`) で `@` を入力した場合も同じシンボル一覧へ遷移します。
+- **同一シンボルの出現箇所ハイライト (`textDocument/documentHighlight`)**: サーバが `documentHighlightProvider` を提供する場合、カーソル移動・編集時に現在のファイル内で同じシンボルを参照・代入している全範囲を取得し、テーマの `editor.selectionHighlightBackground`（または `editor.wordHighlightBackground`）で背景を強調描画します。
 
 ## Semantic Tokens
 
@@ -80,7 +81,7 @@ LSP サーバの semantic tokens は宣言情報に基づき型・読み取り�
 
 ![F2 で未オープンファイルを含む 2 ファイル間のシンボルを改名し ctrl+z で戻す動作](img/rename.svg)
 
-`F2` (`editor.action.rename`) は複数ファイルにまたがるシンボル改名を **`WorkspaceEdit`** として原子的に適用します。
+`F2` (`editor.action.rename`) は複数ファイルにまたがるシンボル改名を **`WorkspaceEdit`** として原子的に適用します。サーバが `renameProvider.prepareProvider: true` を宣言している場合は、プロンプトを開く前に `textDocument/prepareRename` を送信して改名可能な位置かを検証し、サーバが返した対象範囲または `placeholder` を初期入力値として使用します（改名不可の位置ではプロンプトを開かず理由を status bar に表示します）。
 
 1. すべての対象 URI が通常ファイルであること、サーバが指定したドキュメントバージョンが現在と一致していること、編集範囲に重複がないことを適用前に全件検証します。1 件でも不整合があれば何も書き換えずに拒否します。
 2. 開いていない対象ファイルは勝手にディスクへ書き込まず、未保存の変更を持つタブとして開きます（`ctrl+k s` で確認後に一括保存できます）。
@@ -110,5 +111,5 @@ LSP サーバの semantic tokens は宣言情報に基づき型・読み取り�
 
 ## 現在の制約
 
-- `codeLens`、`inlayHint`、`documentHighlight`、`prepareRename` は未要求です。
+- `codeLens` および `inlayHint` は未要求です。
 - サーバとリアルタイム同期するのは現在アクティブなドキュメントのみです（増分同期 `textDocumentSync.change: 2` に対応）。

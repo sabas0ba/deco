@@ -7,19 +7,25 @@
 ### CLI・ワークスペース・開発環境
 
 - ローカル編集でも `--workspace <DIR>` をサポートし、ファイル引数を指定せずにプロジェクトルートを開いて Quick Open、Explorer、全文検索、`.vscode/settings.json` 読み込みを利用可能にした。
+- `workbench.action.files.openFolder` (`ctrl+k ctrl+o`) を実装し、起動後の動的 workspace 切り替え（`.deco/settings.json` / `.vscode/settings.json` と workspace スニペットの再読込、Explorer・Quick Open・全文検索・拡張機能ホスト・LSP・Git の再初期化）に対応した。
+- `.deco/tasks.json` / `.vscode/tasks.json` を読み込むタスクランナー (`workbench.action.tasks.build` / `ctrl+shift+b`, `workbench.action.tasks.test`, `workbench.action.tasks.runTask`) を実装し、統合ターミナルでのタスク実行および標準 problem matcher (`$rustc`, `$tsc`, `$gcc`, `$go`) による診断・Problems ビュー連携に対応した（`runOptions.runOn: "folderOpen"` の自動実行はセキュリティ上抑止）。
 - `-g` / `--goto` オプションおよび `file:line[:column]` 形式のファイル引数をサポートし、指定行・列にカーソルを移動した状態で開けるようにした。
-- Quick Open (`ctrl+p`) で `file:line[:column]` 指定およびアクティブファイル内の `:line[:column]` ジャンプに対応した。
+- Quick Open (`ctrl+p`) で `file:line[:column]` 指定、アクティブファイル内の `:line[:column]` ジャンプ、先頭 `>` 入力によるコマンドパレットへの遷移、および先頭 `@` 入力によるドキュメントシンボル一覧への遷移に対応した。
 - Nix 環境向けの開発環境定義 `shell.nix` を追加した。
 
 ### 設定・キーバインド・表示
 
 - `workbench.action.openSettings` (`ctrl+,`) および `workbench.action.openGlobalKeybindings` (`ctrl+k ctrl+s`) を実装し、ユーザー設定ファイルのオープンと保存時 (`ctrl+s`) の即時ホットリロードに対応した。
 - Zen Mode (`ctrl+k z`, `workbench.action.toggleZenMode`, `inZenMode` コンテキストキー) と、GPU フロントエンド向けのズーム操作 (`ctrl+=`, `ctrl+-`, `ctrl+0`, `workbench.action.zoomIn` / `zoomOut` / `zoomReset`) を実装した。
+- panel 内に Output ビュー (`workbench.action.output.toggleOutput` / `ctrl+shift+u`, `workbench.output.action.clearOutput`, `outputFocus` コンテキストキー) を追加し、設定・LSP・Git・拡張機能・workspace・タスクの稼働ログ閲覧に対応した。
+- 複数の統合ターミナル起動時に panel ヘッダへタブ一覧を描画し、左クリックによる切り替えおよび中クリックによる終了に対応した。
 - `files.trimTrailingWhitespace` による保存時の末尾空白自動削除と、`workbench.action.editor.changeEOL` による改行コード (LF / CRLF) 切替および CRLF 表示を追加した。
 - `editor.tabCompletion` (`"on"`, `"onlySnippets"`, `"off"`) による `Tab` キーでのユーザースニペット展開に対応した。
 
 ### 編集・タブ・マウス・Git・拡張機能・言語対応
 
+- 対応括弧へのジャンプ (`editor.action.jumpToBracket` / `ctrl+shift+\`)、括弧範囲の選択 (`editor.action.selectToBracket`)、選択範囲の括弧・引用符囲み (`editor.autoSurround`)、自動補完された空括弧・引用符対の Backspace 同時削除 (`editor.autoClosingDelete`)、および `alt+click` によるマルチカーソルの追加・解除を実装した。
+- LSP の `textDocument/prepareRename`（改名可否の事前検証と対象範囲・初期名の取得）および `textDocument/documentHighlight`（同一ファイル内の同一シンボル出現箇所ハイライト）に対応した。
 - 行結合 (`joinLines`)、行ソート (`sortLinesAscending` / `sortLinesDescending`)、大文字・小文字変換 (`transformToUppercase` / `transformToLowercase`)、選択複製 (`duplicateSelection`)、インデント変換 (`indentationToSpaces` / `indentationToTabs`)、末尾空白削除 (`trimTrailingWhitespace`) を追加した。
 - タブ一括クローズ (`closeOtherEditors`, `closeSavedEditors`, `closeAllEditors`)、パスコピー (`copyFilePath`, `copyRelativeFilePath`)、中クリックによるタブクローズを追加した。
 - コマンドパレット・Quick Open 等の prompt リスト、Source Control ビュー、Problems ビューでのマウスホイールスクロールに対応した。

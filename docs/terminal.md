@@ -17,16 +17,16 @@
 
 履歴スクロール用キーは通常画面でのみ履歴をスクロールし、`vim` や `less` など代替画面 (alternate screen) を使用するフルスクリーンプログラム実行中はそのプログラムへ渡されます。シェルが終了すると終了コードを status bar に表示し、次のキー入力でターミナルを閉じます。
 
-## 複数ターミナルの管理
+## 複数ターミナルの管理とタブ操作
 
-`` ctrl+shift+` ``（端末エミュレータ側がこのキー組合せを区別しない場合はコマンドパレットの `Terminal: Create New Terminal`）で追加のシェルインスタンスを起動できます。各インスタンスは独立した画面・スクロールバック履歴・プロセスを持ち、panel 見出しに `TERMINAL 2/3` の形式で現在位置を表示します。`ctrl+pagedown` / `ctrl+pageup` で切り替え、`workbench.action.terminal.kill` で現在表示中のシェルを終了します。
+`` ctrl+shift+` ``（端末エミュレータ側がこのキー組合せを区別しない場合はコマンドパレットの `Terminal: Create New Terminal`）で追加のシェルインスタンスを起動できます。各インスタンスは独立した画面・スクロールバック履歴・プロセスを持ち、2 つ以上のターミナルが存在する場合は panel 見出しに `TERMINAL 2/2  1  [2]`（タスク実行用ターミナルでは `[2: build]` のようにラベル付き）のタブ一覧を表示します。`ctrl+pagedown` / `ctrl+pageup` またはタブの左クリックで切り替え、`workbench.action.terminal.kill` またはタブの中クリックで該当シェルを終了します。
 
 ## シェルへ渡すキーとエディタが処理するキー
 
 ターミナルがフォーカスを持っている間、以下のエディタ制御コマンドを除くすべてのキー入力は xterm 互換シーケンス (`TERM=xterm-256color`) に符号化されてシェルへ送られます。
 
 - 上表のターミナル操作コマンド
-- `ctrl+j`、`ctrl+b`、`ctrl+shift+p`、`ctrl+p`、`ctrl+q`、`ctrl+shift+m`（[Problems ビュー](language-servers.md#the-problems-view)への切替）
+- `ctrl+j`、`ctrl+b`、`ctrl+shift+p`、`ctrl+p`、`ctrl+q`、`ctrl+shift+m`（[Problems ビュー](language-servers.md#the-problems-view)）、`ctrl+shift+u`（[Output ビュー](chrome.md#output-ビュー)）、`ctrl+shift+b`（ビルドタスク実行）
 - 他領域へフォーカスを移すコマンド（`ctrl+1`、`ctrl+2`、`ctrl+shift+e`、`ctrl+shift+g`、`workbench.action.focusActiveEditorGroup`）
 
 `ctrl+k` などの chord プレフィックスはターミナル内ではエディタに奪われずシェルへそのまま渡されるため、シェル上の行末削除 (`ctrl+k`) が通常どおり機能します。bracketed paste 有効時はペースト文字列内の終了シーケンスを除去してから送出し、貼り付け途中での意図しないコマンド実行を防ぎます。
@@ -62,7 +62,16 @@
 - **画面モデル**: カーソル移動、消去、文字・行の挿入削除、スクロール領域、タブストップ、DEC 罫線文字、16 色 / 256 色 / TrueColor SGR、全角・結合文字、代替画面 (47 / 1047 / 1049)、bracketed paste、マウスレポートモード (1000 / 1002 / 1003 / 1006) を処理します。配色はテーマの `terminal.*` キーを参照します。
 - **疑似端末 (PTY)**: Unix では `libc` の `openpty` / `fork` / `execve`、Windows では `windows-sys` の ConPTY と `CreateProcessW` を直接呼び出します。ターミナル内プログラムから送られた OSC 52 等がエディタ本体やホストのクリップボードを書き換えることはありません。
 
+## タスクランナー連携 (`tasks.json`)
+
+workspace 直下の `.deco/tasks.json`（優先）または `.vscode/tasks.json` から JSONC 形式でタスク定義を読み込み、専用の統合ターミナルタブ上で実行します。
+
+- **コマンド**: `ctrl+shift+b` (`workbench.action.tasks.build`)、`workbench.action.tasks.test`、`workbench.action.tasks.runTask`。`group` が `"build"` / `"test"` または `{"kind": "build" | "test", "isDefault": true}` のタスクを判別し、既定タスクが 1 件に定まらない場合はピッカーを表示します。
+- **実行方式と変数展開**: `"type": "shell"`（ユーザーの既定シェル経由で実行）および `"type": "process"`（シェルを介さず直接起動）に対応し、`command`・`args`・`options.cwd`・`options.env` 内の `${workspaceFolder}`、`${workspaceFolderBasename}`、`${file}`、`${relativeFile}`、`${fileBasename}`、`${fileBasenameNoExtension}`、`${fileDirname}`、`${fileExtname}`、`${lineNumber}`、`${pathSeparator}` を展開します。
+- **セキュリティ境界**: リポジトリを開いただけで任意コマンドが実行されるのを防ぐため、`runOptions.runOn: "folderOpen"` などの自動実行指定は常に無視し、ユーザーが明示的にタスク実行コマンドを呼び出した場合のみ起動します。
+- **Problem Matcher**: `"problemMatcher"` に指定された `$rustc`、`$tsc`、`$gcc`、`$go`（配列指定も可）でターミナル出力をストリーミング解析し、検出したエラー・警告をエディタの診断ストア、[Problems ビュー](language-servers.md#the-problems-view) (`ctrl+shift+m`)、および `F8` 巡回へ反映します。
+
 ## 現在の制約
 
-- 複数ターミナルのタブバー表示および横並び分割表示は未実装です。
+- 複数ターミナルの横並び画面分割表示は未実装です。
 - `terminal.integrated.cwd`、`terminal.integrated.env.*`、`terminal.integrated.commandsToSkipShell` の個別カスタマイズは未実装です。
