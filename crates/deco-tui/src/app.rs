@@ -413,7 +413,7 @@ fn auto_save_due(settings: &deco_config::EditorSettings, idle_ms: u64, dirty: bo
 
 /// Runs the editor until the user quits.
 pub fn run(session: &mut Session, path: Option<PathBuf>) -> Result<()> {
-    run_with(session, path, None)
+    run_with(session, path, None, None)
 }
 
 /// The remote's matches as palette entries, minus what `files.exclude` hides.
@@ -491,6 +491,7 @@ pub struct RemoteSession {
 pub fn run_with(
     session: &mut Session,
     path: Option<PathBuf>,
+    workspace: Option<PathBuf>,
     remote: Option<RemoteSession>,
 ) -> Result<()> {
     // `deco.mouse: false` leaves the mouse to the terminal, for selecting
@@ -508,6 +509,7 @@ pub fn run_with(
         session,
         Options {
             started_with: path,
+            workspace,
             remote,
             size,
             ..Options::default()
@@ -588,8 +590,11 @@ pub enum Flow {
 /// the test runner's.
 pub struct Options {
     /// The file deco was started with. Relative paths and the language server's
-    /// workspace root are resolved against its directory.
+    /// workspace root are resolved against its directory when `workspace` is unset.
     pub started_with: Option<PathBuf>,
+    /// Explicit workspace root directory (`--workspace <DIR>`), overriding the
+    /// directory inferred from `started_with`.
+    pub workspace: Option<PathBuf>,
     /// Present when every file this session reads and writes is on another
     /// machine. It also determines where language servers are started.
     pub remote: Option<RemoteSession>,
@@ -600,6 +605,9 @@ pub struct Options {
     /// `None` keeps decisions only for this session. Scenarios use this, and deco
     /// uses it when it cannot determine its configuration directory.
     pub permissions_file: Option<PathBuf>,
+    /// User configuration file locations (`settings.json`, `keybindings.json`),
+    /// used by `workbench.action.openSettings` and `openGlobalKeybindings`.
+    pub config_paths: Option<deco_config::paths::ConfigPaths>,
     /// What a leading `~` in a typed path expands to.
     pub home: Option<PathBuf>,
     /// The base for a relative typed path when the session has no file that
@@ -612,16 +620,17 @@ pub struct Options {
 
 impl Default for Options {
     fn default() -> Self {
+        let env = deco_config::paths::Env::from_process();
+        let config_paths =
+            deco_config::paths::ConfigPaths::deco(&env, deco_config::paths::Layout::host());
         Self {
             started_with: None,
+            workspace: None,
             remote: None,
             extension_roots: extension_roots(),
-            permissions_file: deco_config::paths::ConfigPaths::deco(
-                &deco_config::paths::Env::from_process(),
-                deco_config::paths::Layout::host(),
-            )
-            .map(|paths| paths.permissions),
-            home: deco_config::paths::Env::from_process().home,
+            permissions_file: config_paths.as_ref().map(|paths| paths.permissions.clone()),
+            config_paths,
+            home: env.home,
             cwd: std::env::current_dir().ok(),
             size: (80, 24),
         }
@@ -641,6 +650,7 @@ pub struct Driver {
     remote: Option<deco_remote::Client>,
     started_with: Option<PathBuf>,
     extension_roots: Vec<PathBuf>,
+    config_paths: Option<deco_config::paths::ConfigPaths>,
     home: Option<PathBuf>,
     cwd: Option<PathBuf>,
     width: u16,
@@ -705,9 +715,11 @@ impl Driver {
     pub fn start(session: &mut Session, options: Options) -> Self {
         let Options {
             started_with,
+            workspace,
             remote,
             extension_roots,
             permissions_file,
+            config_paths,
             home,
             cwd,
             size: (width, height),
@@ -738,12 +750,12 @@ impl Driver {
             }
             None => (crate::lsp::Location::Here, None, None, false),
         };
+        let local_workspace = workspace.or_else(|| workspace_root(started_with.as_deref()));
         let workspace_roots = match &location {
             crate::lsp::Location::Remote { workspace, .. } => Some(workspace.clone()),
-            crate::lsp::Location::Here => workspace_root(started_with.as_deref()),
+            crate::lsp::Location::Here => local_workspace.clone(),
         };
-        let mut lsp =
-            Lsp::with_location(session, workspace_root(started_with.as_deref()), location);
+        let mut lsp = Lsp::with_location(session, local_workspace, location);
         // Started the same way in both cases. A remote session runs its servers on
         // the machine that holds the files, because only that machine can read
         // them.
@@ -768,8 +780,13 @@ impl Driver {
         let catalogue = crate::extensions::discover(&extension_roots);
         session.problems.extend(catalogue.problems.iter().cloned());
         session
+            .problems
+            .extend(crate::extensions::untrusted_host_overrides(
+                &session.settings,
+            ));
+        session
             .frontend_commands
-            .extend(crate::extensions::rows(&catalogue));
+            .extend(crate::extensions::rows_for(&catalogue, &session.settings));
 
         Self {
             lsp,
@@ -791,6 +808,7 @@ impl Driver {
             remote,
             started_with,
             extension_roots,
+            config_paths,
             home,
             cwd,
             width,
@@ -853,6 +871,11 @@ impl Driver {
             self.lsp.hover(),
             self.lsp.suggest(),
         )
+    }
+
+    /// The current frame dimensions in cells `(width, height)`.
+    pub fn cell_size(&self) -> (u16, u16) {
+        (self.width, self.height)
     }
 
     /// The terminal changed size.
@@ -932,7 +955,14 @@ impl Driver {
         };
         let idle = now_ms.saturating_sub(at);
         if auto_save_due(&session.document.settings, idle, session.document.dirty) {
-            if save(session, self.remote.as_mut(), &mut self.disk, false)? {
+            if save(
+                session,
+                self.remote.as_mut(),
+                &mut self.disk,
+                self.config_paths.as_ref(),
+                &self.extension_roots,
+                false,
+            )? {
                 self.lsp.saved(session);
             }
             self.edited_at = None;
@@ -1154,13 +1184,27 @@ impl Driver {
                     WHEEL_ROWS
                 };
                 match under {
+                    Hit::Prompt { .. } => {
+                        let step = if event.action == Action::ScrollUp {
+                            -1
+                        } else {
+                            1
+                        };
+                        session.scroll_prompt(step);
+                    }
                     Hit::Text { group, .. } => {
                         session.scroll_text(group, rows);
                     }
                     Hit::SideBar { .. } | Hit::SideBarHeading
-                        if crate::mouse::tree_showing(session) =>
+                        if crate::mouse::side_bar_scrollable(session) =>
                     {
                         session.scroll_side_bar(rows);
+                    }
+                    Hit::Problem { .. } => {
+                        session.scroll_problems(rows);
+                    }
+                    Hit::Panel if session.panel_view() == deco_editor::PanelView::Problems => {
+                        session.scroll_problems(rows);
                     }
                     Hit::Terminal { row, col } if program_wants_mouse(session, event) => {
                         return self.report_to_program(session, event, row, col, now_ms);
@@ -1172,6 +1216,22 @@ impl Driver {
                 }
                 Ok(Flow::Continue)
             }
+            Action::Press(Button::Middle) => match under {
+                Hit::Tab { index } => {
+                    self.act(session, now_ms, None, false, |s| s.close_tab_at(index))
+                }
+                Hit::Terminal { row, col } if program_wants_mouse(session, event) => {
+                    self.held = Held::Program {
+                        top: event.row - row as u16,
+                        left: event.col - col as u16,
+                    };
+                    self.report_to_program(session, event, row, col, now_ms)
+                }
+                _ => {
+                    self.dirty = false;
+                    Ok(Flow::Continue)
+                }
+            },
             // Other buttons and bare moves matter only to a program that
             // asked for them.
             Action::Press(_) | Action::Drag(_) | Action::Move => match under {
@@ -1266,6 +1326,7 @@ impl Driver {
             remote,
             started_with: path,
             extension_roots,
+            config_paths,
             home,
             cwd,
             dirty,
@@ -1308,7 +1369,15 @@ impl Driver {
             Outcome::KillTerminal(id) => terminals.retain(|shell| shell.id != id),
             Outcome::Quit => return Ok(Flow::Quit),
             Outcome::Save => {
-                if save(session, remote.as_mut(), disk, true)? {
+                let saved = save(
+                    session,
+                    remote.as_mut(),
+                    disk,
+                    config_paths.as_ref(),
+                    extension_roots,
+                    true,
+                )?;
+                if saved {
                     lsp.saved(session);
                 }
             }
@@ -1343,13 +1412,13 @@ impl Driver {
                     Some(_) => target,
                     None => resolve_path(&target, path.as_deref(), home.as_deref(), cwd.as_deref()),
                 };
+                session.prepare_save(now_ms);
+                let contents = session.save_contents();
                 let written = match remote.as_mut() {
                     Some(client) => client
-                        .write(&target.display().to_string(), &session.save_contents())
+                        .write(&target.display().to_string(), &contents)
                         .map_err(|error| format!("{}: {error}", target.display())),
-                    None => {
-                        write_file(&target, &session.save_contents(), session.document.encoding)
-                    }
+                    None => write_file(&target, &contents, session.document.encoding),
                 };
                 match written {
                     Ok(()) => {
@@ -1450,10 +1519,66 @@ impl Driver {
                 // it; a refused or failed write keeps the old one.
                 let before = session.document.encoding;
                 session.document.encoding = encoding;
-                if save(session, None, disk, true)? {
+                if save(
+                    session,
+                    None,
+                    disk,
+                    config_paths.as_ref(),
+                    extension_roots,
+                    true,
+                )? {
                     lsp.saved(session);
                 } else {
                     session.document.encoding = before;
+                }
+            }
+            Outcome::OpenConfigFile(kind) => {
+                if remote.is_some() {
+                    session.status = Some(
+                        "local user configuration cannot be edited in a remote session".to_owned(),
+                    );
+                } else if let Some(paths) = config_paths.as_ref() {
+                    let (target, seed) = match kind {
+                        deco_editor::commands::ConfigFileKind::Settings => {
+                            (paths.settings.clone(), "{\n    \n}\n")
+                        }
+                        deco_editor::commands::ConfigFileKind::Keybindings => {
+                            (paths.keybindings.clone(), "[\n    \n]\n")
+                        }
+                    };
+                    if session.encoding_of(&target).is_some() {
+                        session.open(target, "");
+                    } else {
+                        let default_enc =
+                            crate::text_file::default_encoding(&session.settings, &target);
+                        match crate::text_file::read(&target, default_enc) {
+                            Ok((text, read_encoding)) => {
+                                disk.remember(&target);
+                                session.open(target.clone(), &text);
+                                session.set_encoding_of(&target, read_encoding);
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                                session.open(target.clone(), seed);
+                                session.set_encoding_of(&target, default_enc);
+                                let at = session
+                                    .document
+                                    .buffer
+                                    .clamp_position(deco_core::Position::new(1, 4));
+                                session.view.selections = deco_core::SelectionSet::caret(at);
+                                session.view.reveal_cursor(
+                                    &session.document.buffer,
+                                    &session.document.settings,
+                                );
+                            }
+                            Err(error) => {
+                                session.status =
+                                    Some(format!("could not open {}: {error}", target.display()));
+                            }
+                        }
+                    }
+                } else {
+                    session.status =
+                        Some("could not determine the configuration directory".to_owned());
                 }
             }
             // The user chose a remembered permission to forget. The decision is
@@ -1510,7 +1635,10 @@ impl Driver {
                 }
             }
             Outcome::SearchInFiles { query, options } => {
-                let root = workspace_root(path.as_deref()).unwrap_or_else(|| PathBuf::from("."));
+                let root = tree_root
+                    .clone()
+                    .or_else(|| workspace_root(path.as_deref()))
+                    .unwrap_or_else(|| PathBuf::from("."));
                 let found = crate::files::search(&root, &session.settings, &query, options);
                 let (truncated, count) = (found.truncated, found.matches.len());
                 session.offer_search_results(&query, found.matches);
@@ -1528,7 +1656,10 @@ impl Driver {
                 replacement,
                 options,
             } => {
-                let root = workspace_root(path.as_deref()).unwrap_or_else(|| PathBuf::from("."));
+                let root = tree_root
+                    .clone()
+                    .or_else(|| workspace_root(path.as_deref()))
+                    .unwrap_or_else(|| PathBuf::from("."));
                 let searched = match remote.as_mut() {
                     Some(client) => client
                         .search(&query, options)
@@ -1774,8 +1905,10 @@ impl Driver {
                     }
                 }
                 "workbench.action.quickOpen" => {
-                    let root =
-                        workspace_root(path.as_deref()).unwrap_or_else(|| PathBuf::from("."));
+                    let root = tree_root
+                        .clone()
+                        .or_else(|| workspace_root(path.as_deref()))
+                        .unwrap_or_else(|| PathBuf::from("."));
                     let listing = crate::files::list(&root, &session.settings);
                     let truncated = listing.truncated;
                     session.offer_files(listing.files);
@@ -2512,6 +2645,8 @@ fn save(
     session: &mut Session,
     remote: Option<&mut deco_remote::Client>,
     disk: &mut crate::disk::DiskWatch,
+    config_paths: Option<&deco_config::paths::ConfigPaths>,
+    extension_roots: &[PathBuf],
     asked: bool,
 ) -> Result<bool> {
     let Some(path) = session.document.path.clone() else {
@@ -2523,6 +2658,7 @@ fn save(
     // drop while the editor keeps the text and can retry. A failed local write
     // remains fatal, so the editor never reports "saved" when the write failed.
     if let Some(client) = remote {
+        session.prepare_save(0);
         let name = path.display().to_string();
         return match client.write(&name, &session.save_contents()) {
             Ok(()) => {
@@ -2554,11 +2690,16 @@ fn save(
         ));
         return Ok(false);
     }
+    if config_paths.is_some_and(|paths| paths.settings == path || paths.keybindings == path) {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    session.prepare_save(0);
+    let contents = session.save_contents();
     // An encoding that cannot hold the text is reported rather than fatal:
     // nothing was written, and the text is still in the editor.
-    if let Err(error) =
-        crate::text_file::write(&path, &session.save_contents(), session.document.encoding)
-    {
+    if let Err(error) = crate::text_file::write(&path, &contents, session.document.encoding) {
         if error.kind() == std::io::ErrorKind::InvalidData {
             session.status = Some(format!("{}: {error}", path.display()));
             return Ok(false);
@@ -2568,7 +2709,58 @@ fn save(
     disk.remember(&path);
     session.mark_saved();
     session.status = Some(format!("Saved {}", path.display()));
+    reload_saved_config(session, &path, &contents, config_paths, extension_roots);
     Ok(true)
+}
+
+/// Applies changes immediately when `settings.json` or `keybindings.json` is saved.
+fn reload_saved_config(
+    session: &mut Session,
+    path: &Path,
+    contents: &str,
+    config_paths: Option<&deco_config::paths::ConfigPaths>,
+    extension_roots: &[PathBuf],
+) {
+    let Some(paths) = config_paths else {
+        return;
+    };
+    if path == paths.settings {
+        match session.reload_user_settings(contents) {
+            Ok(theme_name) => {
+                let wanted = theme_name.as_deref().unwrap_or("Default Dark Modern");
+                if session.theme.name != wanted {
+                    let available = crate::themes::list(extension_roots);
+                    let theme_path = available
+                        .iter()
+                        .find(|entry| entry.label == wanted)
+                        .and_then(|entry| entry.path.as_deref());
+                    match load_theme(wanted, theme_path) {
+                        Ok(theme) => {
+                            session.theme = theme;
+                        }
+                        Err(error) => {
+                            session.problems.push(error.clone());
+                            session.status = Some(error);
+                            return;
+                        }
+                    }
+                }
+                session.status = Some("Saved settings.json and reloaded settings".to_owned());
+            }
+            Err(error) => {
+                let message = format!("settings.json: {error}");
+                session.problems.push(message);
+                session.status = Some(format!("Saved settings.json, with error: {error}"));
+            }
+        }
+    } else if path == paths.keybindings {
+        let problems = session.reload_user_keybindings(contents);
+        if problems.is_empty() {
+            session.status = Some("Saved keybindings.json and reloaded keybindings".to_owned());
+        } else {
+            session.status = Some(format!("Saved keybindings.json, with {}", problems[0]));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3397,6 +3589,8 @@ mod tests {
             &mut session,
             None,
             &mut crate::disk::DiskWatch::default(),
+            None,
+            &[],
             true,
         )
         .unwrap();
@@ -3580,6 +3774,8 @@ mod tests {
             &mut session,
             None,
             &mut crate::disk::DiskWatch::default(),
+            None,
+            &[],
             true,
         )
         .unwrap();

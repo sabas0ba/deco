@@ -205,6 +205,17 @@ impl SourceControl {
         }
     }
 
+    /// Scrolls the view by `rows` lines (clamped to the drawn content) without
+    /// moving the selection, for mouse wheel scrolling.
+    pub fn scroll_by(&mut self, rows: isize, height: usize) {
+        if self.rows.is_empty() || height == 0 {
+            return;
+        }
+        let total_lines = self.line_of(self.rows.len());
+        let max_scroll = total_lines.saturating_sub(height);
+        self.scroll = (self.scroll as isize + rows).clamp(0, max_scroll as isize) as usize;
+    }
+
     /// Which drawn line a row sits on, headings included.
     fn line_of(&self, index: usize) -> usize {
         let mut line = 0;

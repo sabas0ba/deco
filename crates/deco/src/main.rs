@@ -86,8 +86,9 @@ fn main() -> Result<()> {
         }
     }
 
+    let local_workspace = startup::local_workspace(&cli, &boot)?;
     if remote.is_none() {
-        startup::open_local(&mut session, &cli.files, &boot)?;
+        startup::open_local_with_goto(&mut session, &cli.files, cli.goto, &boot)?;
     }
     startup::focus_first(&mut session, cli.files.len());
 
@@ -108,9 +109,10 @@ fn main() -> Result<()> {
         eprintln!("deco: {}", deco_tui::sanitise(problem));
     }
 
+    let started_with = startup::resolved_first_file(&cli, &boot);
     match cli.frontend {
-        Frontend::Tui => deco_tui::run_with(&mut session, cli.files.first().cloned(), remote),
-        Frontend::Gui => run_gui(&mut session, cli.files.first().cloned(), remote),
+        Frontend::Tui => deco_tui::run_with(&mut session, started_with, local_workspace, remote),
+        Frontend::Gui => run_gui(&mut session, started_with, local_workspace, remote),
     }
 }
 
@@ -118,15 +120,17 @@ fn main() -> Result<()> {
 fn run_gui(
     session: &mut Session,
     started_with: Option<std::path::PathBuf>,
+    workspace: Option<std::path::PathBuf>,
     remote: Option<deco_tui::RemoteSession>,
 ) -> Result<()> {
-    deco_gui::run(session, started_with, remote)
+    deco_gui::run(session, started_with, workspace, remote)
 }
 
 #[cfg(not(feature = "gui"))]
 fn run_gui(
     _session: &mut Session,
     _started_with: Option<std::path::PathBuf>,
+    _workspace: Option<std::path::PathBuf>,
     _remote: Option<deco_tui::RemoteSession>,
 ) -> Result<()> {
     anyhow::bail!(

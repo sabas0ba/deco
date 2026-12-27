@@ -1,43 +1,39 @@
-# The integrated terminal
+# 統合ターミナル
 
-![Opening the terminal with ctrl+`, running two commands, and moving back to the text and to the terminal again](img/terminal.svg)
+![ctrl+` でターミナルを開き、2 つのコマンドを実行し、エディタ本文とターミナルを行き来する動作](img/terminal.svg)
 
-`` ctrl+` `` opens the [panel](chrome.md) with a shell in it and gives the shell the keyboard. Pressing it again in the terminal hides the panel and returns the keyboard to the text; the shell keeps running, and the next `` ctrl+` `` shows it again as it was. The shell starts in the workspace's directory.
+`` ctrl+` `` は [panel](chrome.md) 内にシェルを起動してキーボードフォーカスを移します。ターミナルにフォーカスがある状態で再度 `` ctrl+` `` を押すと、シェルプロセスを継続させたまま panel を閉じてエディタ本文にフォーカスを戻します。シェルは workspace ルートディレクトリを作業ディレクトリとして起動します。TUI・GUI の両フロントエンドおよびリモートセッションで利用できます。
 
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
 | `` ctrl+` `` | `workbench.action.terminal.toggleTerminal` |
-| `shift+pageup` / `shift+pagedown` | `workbench.action.terminal.scrollUpPage` / `…scrollDownPage` |
-| `ctrl+home` / `ctrl+end` | `workbench.action.terminal.scrollToTop` / `…scrollToBottom` |
-| `ctrl+shift+v` (`cmd+v` on macOS) | `workbench.action.terminal.paste` |
 | `` ctrl+shift+` `` | `workbench.action.terminal.new` |
-| `ctrl+pagedown` / `ctrl+pageup` (`cmd+shift+]` / `cmd+shift+[` on macOS) | `workbench.action.terminal.focusNext` / `…focusPrevious` |
-| `ctrl+shift+c` (`cmd+c` on macOS), while text is selected | `workbench.action.terminal.copySelection` |
-| | `workbench.action.terminal.kill` |
+| `ctrl+pagedown` / `ctrl+pageup` (macOS: `cmd+shift+]` / `cmd+shift+[`) | `workbench.action.terminal.focusNext` / `workbench.action.terminal.focusPrevious` |
+| `shift+pageup` / `shift+pagedown` | `workbench.action.terminal.scrollUpPage` / `workbench.action.terminal.scrollDownPage` |
+| `ctrl+home` / `ctrl+end` | `workbench.action.terminal.scrollToTop` / `workbench.action.terminal.scrollToBottom` |
+| `ctrl+shift+v` (macOS: `cmd+v`) | `workbench.action.terminal.paste` |
+| `ctrl+shift+c` (macOS: `cmd+c`, 選択範囲があるとき) | `workbench.action.terminal.copySelection` |
+| コマンドパレット | `workbench.action.terminal.kill` |
 
-The scrolling keys apply only while the program is on its normal screen; a full-screen program such as `vim` or `less` receives them. When the shell exits, the status line shows its exit code and the screen stays until a key is pressed in it. The next `` ctrl+` `` starts a new shell.
+履歴スクロール用キーは通常画面でのみ履歴をスクロールし、`vim` や `less` など代替画面 (alternate screen) を使用するフルスクリーンプログラム実行中はそのプログラムへ渡されます。シェルが終了すると終了コードを status bar に表示し、次のキー入力でターミナルを閉じます。
 
-## Several terminals
+## 複数ターミナルの管理
 
-`` ctrl+shift+` `` starts another shell in a terminal of its own and shows it. Each terminal keeps its own screen, history and shell; keys go only to the one shown, and output reaches its own screen whichever is shown. The panel's title names the one shown, as `TERMINAL 2/3`, because there are no tabs. `ctrl+pagedown` and `ctrl+pageup` show the next and previous terminal, wrapping. `workbench.action.terminal.kill` stops the shell of the one shown and shows the next; killing the last hides the panel. An exited terminal closes on the next key pressed in it, and the panel stays on another one if any is left. All terminals have the panel's size, and are resized with it.
+`` ctrl+shift+` ``（端末エミュレータ側がこのキー組合せを区別しない場合はコマンドパレットの `Terminal: Create New Terminal`）で追加のシェルインスタンスを起動できます。各インスタンスは独立した画面・スクロールバック履歴・プロセスを持ち、panel 見出しに `TERMINAL 2/3` の形式で現在位置を表示します。`ctrl+pagedown` / `ctrl+pageup` で切り替え、`workbench.action.terminal.kill` で現在表示中のシェルを終了します。
 
-Many terminal emulators send nothing distinct for `` ctrl+shift+` ``, so the key may arrive as another or not at all. **Terminal: Create New Terminal** in the command palette starts one in every terminal emulator, and the key can be rebound in `keybindings.json`.
+## シェルへ渡すキーとエディタが処理するキー
 
-## Which keys the shell gets
+ターミナルがフォーカスを持っている間、以下のエディタ制御コマンドを除くすべてのキー入力は xterm 互換シーケンス (`TERM=xterm-256color`) に符号化されてシェルへ送られます。
 
-While the terminal has the keyboard, every key goes to the program in it except those bound to the following commands, which stay with the editor. This is the part of VS Code's `terminal.integrated.commandsToSkipShell` default that deco implements:
+- 上表のターミナル操作コマンド
+- `ctrl+j`、`ctrl+b`、`ctrl+shift+p`、`ctrl+p`、`ctrl+q`、`ctrl+shift+m`（[Problems ビュー](language-servers.md#the-problems-view)への切替）
+- 他領域へフォーカスを移すコマンド（`ctrl+1`、`ctrl+2`、`ctrl+shift+e`、`ctrl+shift+g`、`workbench.action.focusActiveEditorGroup`）
 
-- the terminal commands in the table above;
-- `ctrl+j`, `ctrl+b`, `ctrl+shift+p`, `ctrl+p`, `ctrl+q`, and `ctrl+shift+m`, which switches the panel to the [problems view](language-servers.md#the-problems-view);
-- the keys that move the keyboard to another region: `ctrl+1`, `ctrl+2`, `ctrl+shift+e`, `ctrl+shift+g`, and `workbench.action.focusActiveEditorGroup`.
+`ctrl+k` などの chord プレフィックスはターミナル内ではエディタに奪われずシェルへそのまま渡されるため、シェル上の行末削除 (`ctrl+k`) が通常どおり機能します。bracketed paste 有効時はペースト文字列内の終了シーケンスを除去してから送出し、貼り付け途中での意図しないコマンド実行を防ぎます。
 
-A chord prefix such as `ctrl+k` belongs to the shell in the terminal, so `ctrl+k` deletes to the end of the line there as it does in any terminal. A prompt opened over the terminal, such as the command palette, takes the keys until it closes.
+## シェルプロファイルとセキュリティ境界
 
-Keys are encoded as xterm encodes them, which is what `TERM=xterm-256color` promises: control characters for `ctrl` with a letter, `ESC` before a key held with `alt`, and `ESC [ 1 ; 5 C` for `ctrl+right`. Pasted text is bracketed when the program asks for it, and an end marker inside the pasted text is removed, so a paste cannot end early and run the rest as typed commands.
-
-## The shell
-
-The shell comes from the user's settings, as in VS Code:
+使用するシェルは VS Code と同じ設定キーで指定できます。未設定時は Unix で `$SHELL`（フォールバック `/bin/sh`）、Windows で `%COMSPEC%`（フォールバック `cmd.exe`）を起動します。
 
 ```jsonc
 {
@@ -48,39 +44,25 @@ The shell comes from the user's settings, as in VS Code:
 }
 ```
 
-The platform suffix is `linux`, `osx` or `windows`. `path` may also be a list of candidates, and the first that exists is used. Without a profile, deco starts `$SHELL` on Unix and `%COMSPEC%` on Windows, and `/bin/sh` or `cmd.exe` when the variable is unset.
+**プロファイル設定はユーザー設定 (`Scope::User`) からのみ読み込まれます。** クローンしたリポジトリの `.vscode/settings.json` や接続先マシンの `machine-settings.json` が任意の実行ファイルを指定してターミナル起動時に実行させることを防ぐため、信頼境界外のプロファイル定義は無視して警告リストに記録します。
 
-**Profiles are read from user settings only.** A workspace's `.vscode/settings.json` or a remote machine's settings could otherwise name a program that runs as soon as the terminal opens. A profile set there is ignored, and the problems list says so. The same rule applies to [language servers](language-servers.md).
+環境変数には `TERM=xterm-256color`、`COLORTERM=truecolor`、`TERM_PROGRAM=deco`、`TERM_PROGRAM_VERSION` が設定され、その上からプロファイルの `env` が適用されます。`terminal.integrated.scrollback`（既定 `1000`）および `terminal.integrated.drawBoldTextInBrightColors`（既定 `true`）に対応しています。
 
-Every shell gets `TERM=xterm-256color`, `COLORTERM=truecolor`, `TERM_PROGRAM=deco` and `TERM_PROGRAM_VERSION`. A profile's `env` is applied after these and can override them.
+## リモートセッションでの動作
 
-`terminal.integrated.scrollback` sets how many lines of history are kept; the default is 1000, as in VS Code. `terminal.integrated.drawBoldTextInBrightColors` is honoured and defaults to `true`.
+<a id="in-a-remote-session"></a>
 
-## In a remote session
+[リモートセッション](remote.md)では、`` ctrl+` `` はファイルサーバと同じ transport（SSH、コンテナ、WSL）経由で接続先マシン上に `deco --pty --workspace DIR --stdio` を起動し、リモートの workspace ディレクトリでリモートユーザーの既定シェルを実行します。キー入力・ウィンドウサイズ変更・出力・終了コードは標準入出力上のバイナリフレームで中継されます。
 
-In a [remote session](remote.md), `` ctrl+` `` runs the shell on the remote machine, in the workspace the remote serves. The editor starts `deco --pty --workspace DIR --stdio` on the remote through the same transport as the file server (SSH, a container or WSL), and the remote deco opens the pseudo-terminal there. Keys, size changes, output and the exit code travel as small binary frames over that process's standard input and output; see [Remote](remote.md#the-integrated-terminal).
+## 内部構成 (`deco-term`)
 
-The remote shell is the remote user's default (`$SHELL`, or `/bin/sh`). The `terminal.integrated.profiles.*` settings name programs on the editor's machine and are not used for it. A remote deco too old to run a terminal is detected from its handshake, and `` ctrl+` `` says to update it.
+外部の端末エミュレーション crate を追加せず、`deco-term` crate で実装しています。
 
-## How it is drawn
+- **VT パーサ**: [vt100.net](https://vt100.net/emu/dec_ansi_parser) の DEC 互換状態機械に基づく UTF-8 パーサです。
+- **画面モデル**: カーソル移動、消去、文字・行の挿入削除、スクロール領域、タブストップ、DEC 罫線文字、16 色 / 256 色 / TrueColor SGR、全角・結合文字、代替画面 (47 / 1047 / 1049)、bracketed paste、マウスレポートモード (1000 / 1002 / 1003 / 1006) を処理します。配色はテーマの `terminal.*` キーを参照します。
+- **疑似端末 (PTY)**: Unix では `libc` の `openpty` / `fork` / `execve`、Windows では `windows-sys` の ConPTY と `CreateProcessW` を直接呼び出します。ターミナル内プログラムから送られた OSC 52 等がエディタ本体やホストのクリップボードを書き換えることはありません。
 
-The terminal's screen is drawn into the panel below its title row, one terminal cell per panel cell, through the same renderer as the rest of the window. When the panel changes size, the screen and the shell are told the new size. Lines are not reflowed: a line keeps its cells and is cut or padded, as in xterm.
+## 現在の制約
 
-Colours come from the theme: `terminal.foreground` and `terminal.background` for the defaults, falling back to the panel's colours, and `terminal.ansiBlack` to `terminal.ansiBrightWhite` for the sixteen ANSI colours, with VS Code's defaults for dark and light themes when the theme does not set them. The other 240 indexed colours are xterm's fixed cube and grey ramp, and direct colour (`38;2;r;g;b`) is drawn as given. Inverse, dim and hidden text are drawn; bold, italic, underline and strikethrough are not, because the terminal frontend's frames carry colours only.
-
-## How it works
-
-The terminal is the `deco-term` crate, and none of it comes from a terminal-emulation crate:
-
-- **The parser** follows the DEC-compatible state machine described at [vt100.net](https://vt100.net/emu/dec_ansi_parser), which is the model xterm implements. Text is UTF-8, so the 8-bit C1 controls are not recognised, as in xterm's UTF-8 mode.
-- **The screen** implements the part of [XTerm Control Sequences](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html) that shells and full-screen programs use: cursor movement, erasing with the current background, inserting and deleting characters and lines, scroll regions, tab stops, the DEC line-drawing set, SGR with 256 and direct colours, wide and combining characters, the alternate screen (modes 47, 1047 and 1049), bracketed paste, and the cursor-position and device-attribute reports.
-- **The pseudo-terminal** is opened through the operating system: `openpty`, `fork` and `execve` on Unix, and a pseudo console (ConPTY, Windows 10 1809 and later) with `CreateProcessW` on Windows. Both are called through `libc` and `windows-sys`, which deco already depended on, so the terminal added no crate. The shell's output is read on a thread of its own, and the event loop polls every 10 ms while a shell is running.
-
-The editor core holds the screen and decides where each key goes; it never starts a process. The frontend starts the shell when the core asks, and moves bytes between the two. This is why the key routing and the screen are tested without a pseudo-terminal, and why the animation above is generated with a scripted shell: the bytes it prints still go through the real parser, screen and renderer.
-
-A program in the terminal cannot reach the editor. Window titles are kept but not shown, and the sequences that would set the clipboard (OSC 52), change colours or open links are ignored.
-
-## Not built yet
-
-- **No tabs or splits.** Several terminals are switched between, one at a time; they cannot be shown side by side, renamed or reordered.
-- **No `terminal.integrated.cwd`, `env.*` or `commandsToSkipShell` settings.** The working directory is the workspace and the list of editor keys is fixed.
+- 複数ターミナルのタブバー表示および横並び分割表示は未実装です。
+- `terminal.integrated.cwd`、`terminal.integrated.env.*`、`terminal.integrated.commandsToSkipShell` の個別カスタマイズは未実装です。

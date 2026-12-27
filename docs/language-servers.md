@@ -1,192 +1,96 @@
-# Language servers
+# Language Server (LSP)
 
-deco implements the Language Server Protocol directly: `Content-Length` framing,
-JSON-RPC 2.0, the full lifecycle, and position-encoding negotiation. It does not
-route through an extension host, so a server works whether or not the matching
-VS Code extension exists.
+`deco` は拡張機能ホストを介さず Language Server Protocol をネイティブに実装しています（`Content-Length` フレーミング、JSON-RPC 2.0、ライフサイクル管理、位置エンコーディング交渉、差分テキスト同期）。そのため対応する VS Code 拡張機能がなくても、`PATH` 上または設定内の LSP サーバ単体で機能します。
 
-## Diagnostics
+## 診断 (Diagnostics) と Problems ビュー
 
-Diagnostics arrive by `textDocument/publishDiagnostics` and replace the previous set for that document. The protocol requires a server to publish the complete list each time, and an empty list means the problems are fixed. The status bar counts errors and warnings; `F8` and `shift+F8` move between them.
+`textDocument/publishDiagnostics` で届いたエラーと警告の件数を status bar に集計し、`F8` / `shift+F8` でファイル内の出現順に巡回します。
 
-![The status bar tally, and F8 walking the problems](img/diagnostics.svg)
+![status bar の診断集計と F8 によるエラー箇所巡回](img/diagnostics.svg)
 
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
-| `F8` | `editor.action.marker.next` |
-| `shift+F8` | `editor.action.marker.prev` |
+| `F8` / `shift+F8` | `editor.action.marker.next` / `editor.action.marker.prev` |
+| `ctrl+shift+m` | `workbench.actions.view.problems` |
 
-`F8` visits problems in **file order**, not publication order. Servers publish in the order analysis finishes, and following that order would move the cursor unpredictably. Navigation wraps around and reports the problem it moved to. Positions are clamped, because a diagnostic can refer to text that has changed since, for example lines deleted before the server published an update.
+### Problems ビュー
 
-Information and hint diagnostics are not included in either count. They do not require action, and the status bar only has room for errors and warnings.
+<a id="the-problems-view"></a>
 
-### The problems view
+![ctrl+shift+m で 2 ファイルの診断一覧を開き、未オープンの該当箇所へジャンプする動作](img/problems.svg)
 
-![ctrl+shift+m lists the problems in two files, and enter opens the one that is not open](img/problems.svg)
-
-`ctrl+shift+m` (`workbench.actions.view.problems`) opens the problems view in the [panel](chrome.md) and gives it the keyboard; pressing it again there hides the panel. The view lists every diagnostic the server has published, including those for files that are not open, one row per problem: a severity letter (`E`, `W`, `I`, `H`) in the theme's colour for that severity, the path relative to the workspace with a one-based line and column, and the first line of the message.
-
-Files are listed in path order and problems in position order within a file. `up`, `down`, `home` and `end` move the selection, `enter` opens the file at the problem and returns the keyboard to the text, and `escape` returns it without opening anything.
-
-When the server stops, or a document in another language replaces it, its problems are removed from the view, because nothing will update or clear them.
+`ctrl+shift+m` は [panel](chrome.md) 内に Problems ビューを開き、現在開いていないファイルを含むサーバ上の全診断（`E` / `W` / `I` / `H`）をファイルパス順・行順で一覧表示します。`↑` / `↓` / `home` / `end` またはマウスホイールで移動し、`enter` またはクリックで該当ファイルの対象位置を開きます。
 
 ## Hover
 
-![A hover box for the symbol under the caret](img/hover.svg)
+![カーソル下のシンボルに対する hover ボックス表示](img/hover.svg)
 
-`ctrl+k ctrl+i` requests hover text and draws it below the caret, or above the caret if there is not enough room below. The hover never covers the status bar, which the editor uses for all other messages, including why a hover might be wrong. `escape` dismisses it, and so does moving the cursor, because the hover describes the previous cursor position.
+`ctrl+k ctrl+i` (`editor.action.showHover`) はカーソル下のシンボルのドキュメント・型情報を取得し、status bar を覆わないようカーソルの下（余白がなければ上）にボックス描画します。LSP 各版の `MarkedString` / `MarkupContent` 形式をすべて解釈し、`escape` またはカーソル移動で閉じます。
 
-The protocol's `contents` field has four shapes across protocol versions and servers: a string, a `MarkedString`, an array of either, or a `MarkupContent`. deco reads all four and flattens them to plain lines.
+## コード補完
 
-## Completion
+![補完候補の表示、入力による絞り込み、確定動作](img/completion.svg)
 
-![Opening the completion list, narrowing it by typing, and accepting an item](img/completion.svg)
-
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
 | `ctrl+space` | `editor.action.triggerSuggest` |
 | `down` / `up` | `selectNextSuggestion` / `selectPrevSuggestion` |
 | `tab` / `enter` | `acceptSelectedSuggestion` |
 | `escape` | `hideSuggestWidget` |
 
-The list opens on `ctrl+space` and on a trigger character requested by the server, such as `.` or `::`. Typing narrows the list and also inserts the character into the document, so the list always matches the typed text; backspace widens it again. Ranking prefers a prefix match, then a case-insensitive prefix match, then a subsequence match. The selected item is the best match for the typed text and is re-chosen as the list narrows or widens. This matches VS Code's default, `editor.suggestSelection: "first"`. deco does not read that setting, so the other values are not available.
+`ctrl+space` またはサーバ指定のトリガ文字（`.` や `::` など）で補完リストを開きます。追加入力するとドキュメントへの文字挿入と同時にクライアント側で即座に候補を絞り込み、前方一致・大文字小文字非依存前方一致・部分列一致の順で最良候補を選択します。左端の記号は項目種別（`f` 関数、`v` 値、`t` 型、`m` モジュール、`k` キーワード、`s` スニペット、`·` その他）を表します。`snippetSupport: true` を宣言しており、プレースホルダ付きの補完項目や[ユーザースニペット](snippets.md)も同一リストから展開できます。
 
-A server's `preselect` still determines the row selected when the list *opens*. It applies to the query as it was when the list was requested.
+## 定義ジャンプ (`F12`)・参照検索 (`shift+f12`)・シンボル一覧 (`ctrl+shift+o`)
 
-The marker in the left column is the item's kind: `f` function, `v` value, `t`
-type, `m` module, `k` keyword, `s` snippet, `·` anything else.
+- **定義移動 (`F12` / `editor.action.revealDefinition`)**: 単一候補なら該当ファイル（別ファイルなら新規または既存タブ）へ直接移動し、複数候補が返った場合はピッカー一覧で選択できます。
+- **参照検索 (`shift+f12` / `editor.action.goToReferences`)**: シンボルの全参照箇所を `path:line: 行テキスト` 形式で一覧表示します。未保存のタブ内にある参照箇所はディスクではなく現在の編集バッファから行テキストを取得します。
+- **ドキュメントシンボル (`ctrl+shift+o` / `workbench.action.gotoSymbol`)**: ネスト構造の `DocumentSymbol[]` とフラットな `SymbolInformation[]` の双方に対応し、コメント全体 (`range`) ではなく識別子位置 (`selectionRange`) にジャンプします。
 
-### Snippet tab stops
+## Semantic Tokens
 
-A completion containing snippet syntax (`$1`, `${1:arg}`, `$0`, variables, choices and transforms) is expanded when accepted, and its fields are filled in with `tab` and `shift+tab`. deco declares `snippetSupport: true` to servers. [Snippets](snippets.md) describes the syntax, the variables and the keys. Your own snippets are offered in the same list, beside the server's items.
+<a id="semantic-tokens"></a>
 
-## References
+LSP サーバの semantic tokens は宣言情報に基づき型・読み取り専用定数・変数シャドウイング・マクロ等を識別し、[内蔵 lexer](highlighting.md) の着色結果の上にテーマの `semanticTokenColors` を適用します。
 
-`shift+f12` lists all references to the symbol under the cursor, and `enter` opens the selected file at that line. It uses the same list as project-wide search, so it filters as you type in the same way.
+![lexer のみの着色、サーバの semantic tokens 適用時、設定無効化時の比較](img/semantic-tokens.svg)
 
-| Key | Command |
+| `editor.semanticHighlighting.enabled` | 動作 |
 | --- | --- |
-| `shift+f12` | `editor.action.goToReferences` |
+| `true` | 常に有効 |
+| `false` | 常に無効 |
+| 未指定 / `"configuredByTheme"` (既定) | テーマ自身の `semanticHighlighting` フラグに従う |
 
-Each row is `path:line: the line's text`, with the path shortened relative to the workspace root. A location outside the workspace keeps its full path, because the directory is then the useful part. The declaration is included, as in VS Code.
+テキスト編集直後は座標ずれによる誤着色を防ぐため旧トークンを破棄して再要求し、応答が届くまでの間は lexer の着色を表示します。
 
-The line's text is taken from the **open document** when the location is in it, and from disk otherwise. The two differ when there are unsaved changes, and the list shows the text as it appears in the editor. Locations in schemes deco cannot open (`jdt:`, `untitled:`) are omitted instead of being listed as rows that do nothing.
+## ドキュメント整形 (`ctrl+shift+i`)
 
-## Go to symbol
+`ctrl+shift+i` (`editor.action.formatDocument`) でファイル全体、`ctrl+k ctrl+f` (`editor.action.formatSelection`) で選択範囲を整形します。`editor.tabSize`、`editor.insertSpaces`、`files.trimTrailingWhitespace`、`files.insertFinalNewline`（言語別上書きを含む）をサーバへ渡し、返却された編集群を末尾から単一トランザクション（1 回の `ctrl+z` で復元可能）として適用します。範囲が重複する不正な編集群はドキュメントを壊さないよう適用前に拒否します。
 
-`ctrl+shift+o` requests the symbols a document declares and shows them in the same list used by references and project search; `enter` goes to the selected one. The picker is documented with the other prompts under [Go to symbol](commands.md#go-to-symbol). This section describes the protocol.
+## Code Actions (`ctrl+.`)
 
-| Key | Command |
-| --- | --- |
-| `ctrl+shift+o` | `workbench.action.gotoSymbol` |
+<a id="code-actions"></a>
 
-`textDocument/documentSymbol` has **two** result shapes, and which one arrives
-depends on the server:
+![ctrl+. でサーバが提供する Quick Fix 一覧を開いて適用する動作](img/code-actions.svg)
 
-```jsonc
-// DocumentSymbol[]: a tree, with the nesting the file has
-[{ "name": "Counter", "kind": 23, "range": {…}, "selectionRange": {…},
-   "children": [{ "name": "bump", "kind": 6, … }] }]
+`ctrl+.` (`editor.action.quickFix`) は選択範囲またはカーソル位置に重なる診断の元 JSON（`data` フィールドを含む）を添えてサーバにアクションを要求します。`codeAction/resolve` による遅延解決および `workspace/executeCommand` 経由の `workspace/applyEdit`（ユーザーが実行要求中の間のみ許可）に対応しています。
 
-// SymbolInformation[]: flat, each with a whole location and a container name
-[{ "name": "bump", "kind": 6, "containerName": "Counter",
-   "location": { "uri": "file:///…", "range": {…} } }]
-```
+## シンボル一括改名 (`F2`)
 
-Both are read and flattened into one list in document order, with a parent before its children, which is the order of the file. A nested symbol shows its full path, so a method three levels down is shown as `outer.middle.leaf`.
+<a id="rename"></a>
 
-A symbol is positioned on `selectionRange`, which covers the identifier, not on `range`, which covers the whole definition and would place the cursor on a doc comment. `SymbolInformation`'s `location.uri` is deliberately **ignored**. The request named one document, so a result for another document is outside the specification, and following it could navigate somewhere unrelated.
+![F2 で未オープンファイルを含む 2 ファイル間のシンボルを改名し ctrl+z で戻す動作](img/rename.svg)
 
-A symbol with no name or no position is dropped, because it cannot be shown or navigated to. A symbol with an unrecognised `SymbolKind` is kept, because the kind comes from a newer specification version than this client supports and the name is still useful.
+`F2` (`editor.action.rename`) は複数ファイルにまたがるシンボル改名を **`WorkspaceEdit`** として原子的に適用します。
 
-Accepting a symbol uses the same open-at-position path as a search result. For the document already on screen, this switches to its own tab, so unsaved changes are kept. Each row stores the path of the requested document, so a response that arrives after you switched tabs still navigates in the correct file.
+1. すべての対象 URI が通常ファイルであること、サーバが指定したドキュメントバージョンが現在と一致していること、編集範囲に重複がないことを適用前に全件検証します。1 件でも不整合があれば何も書き換えずに拒否します。
+2. 開いていない対象ファイルは勝手にディスクへ書き込まず、未保存の変更を持つタブとして開きます（`ctrl+k s` で確認後に一括保存できます）。
+3. 変更された全タブが共通の undo グループ番号を記録するため、どのタブからでも **1 回の `ctrl+z`** で改名全体を取り消せます。なお、ファイル自体の作成・改名・削除を伴う LSP リソース操作はテキスト編集との不整合を防ぐため拒否して通知します。
 
-## Semantic tokens
+## サーバ設定と信頼境界
 
-A server's semantic tokens classify names by meaning: for example, a type distinguished from a variable by its declaration, a shadowed binding, or a macro distinguished from a function. [The lexer](highlighting.md) cannot determine this. deco requests tokens for the whole document when the file opens and after each edit, and colours them with the theme's `semanticTokenColors`.
+<a id="configuring-a-server"></a>
 
-![The same file coloured by the lexer, then by the server, then with the setting off](img/semantic-tokens.svg)
-
-In these frames, `LIMIT` is teal when coloured by the lexer, which only sees that it is capitalised, and blue when coloured by the server, which identifies it as a read-only binding.
-
-Semantic tokens do not replace the lexer. A token type with no theme rule uses the lexer's colour, as does every character that no token covers, such as punctuation, whitespace and the comments most servers do not classify. The document is therefore fully coloured without a server, and more precisely coloured with one.
-
-| Setting | Effect |
-| --- | --- |
-| `editor.semanticHighlighting.enabled: true` | Always draw them |
-| `editor.semanticHighlighting.enabled: false` | Never draw them |
-| absent, or `"configuredByTheme"` | The theme's own `semanticHighlighting` flag decides |
-
-Deferring to the theme is VS Code's default. A theme written without semantic rules looks *worse* with semantic highlighting applied, because the few token types it defines override a lexer that was colouring everything consistently.
-
-The wire format is a flat list of integers, five per token. Each token's position is relative to the previous token: `deltaStart` is relative to the previous token's column when both are on the same line, and is an absolute column otherwise. Tokens whose type is outside the legend the server announced at initialisation are dropped, but they still advance the position, because the next token's coordinates are relative to them.
-
-Tokens describe the text they were computed from, so an edit discards them. Applied to shifted text, they would colour the wrong words, which is worse than lexer-only colouring while the next response is pending. Keypresses that only move the cursor send no request and keep the tokens, and no request is sent while another is outstanding.
-
-The feature requires `full` document support and a non-empty legend. A server that offers only range or delta requests is treated as not supporting the feature, instead of colouring only part of the file.
-
-## Formatting
-
-`ctrl+shift+i` formats the document and `ctrl+k ctrl+f` formats the selection. Both keys require `editorHasDocumentFormattingProvider`, so they do not resolve when the server cannot format, and no failure is reported.
-
-The request uses your settings: `editor.tabSize`, `editor.insertSpaces`, `files.trimTrailingWhitespace` and `files.insertFinalNewline`, resolved through the same settings layers as other settings, including any `[language]` override.
-
-A batch of edits is applied as one transaction, from the end of the document towards the start, against the document as it was before the edits. The batch is one undo step, and no edit is applied at a position shifted by an earlier edit. Overlapping edits are rejected. The specification forbids them, and choosing which ones to apply could corrupt the file without notice.
-
-## Code actions
-
-![ctrl+. listing what the server offers and applying the one chosen](img/code-actions.svg)
-
-`ctrl+.` requests the available actions for the selection, or for the caret if nothing is selected, so a quick fix works without first selecting the error. The actions are shown as a list. The chosen action's edit is applied through the same [`WorkspaceEdit`](#rename) path as a rename: completely or not at all, and undone with one `ctrl+z`.
-
-The key requires `editorHasCodeActionsProvider`, so it does not resolve when the server offers no code actions.
-
-**Code-action requests include the original diagnostic JSON.** Servers may use the opaque `data` field to construct a fix. deco's parsed diagnostic struct retains only fields needed for display, so reconstructing the request from that struct would lose information required by the server.
-
-Diagnostics that **overlap** the selection are sent, not only those contained in it. A selection covering part of an error still refers to that error, and a caret touching a diagnostic also counts.
-
-**An action without an edit is resolved before it is applied.** Servers that compute expensive refactorings send the titles first and compute the edit only for the chosen action. `codeAction/resolve` requests that edit. The action is sent back unchanged, including `data`, because the server uses it to identify the action. If the server has no `resolveProvider`, an action without an edit cannot be applied, and deco declines it with a message naming it.
-
-The list shows actions that deco cannot perform instead of hiding them:
-
-| What arrived | What happens |
-| --- | --- |
-| An action with an edit | Applied |
-| An action with no edit, from a server that resolves | Resolved, then applied |
-| An action with no edit, from one that does not | Declined, naming the action |
-| A disabled action | Listed with the server's reason, in the second column; choosing it repeats the reason |
-| A bare `Command`, or an action with a command | The edit, if any, is applied; then the command is run on the server — see below |
-| An edit that creates, renames or deletes a file | Declined for **that action only**, naming the operation |
-
-Because of the last row, the edit is parsed when an action is chosen, not when the menu is built. One unsupported entry does not remove the other, valid entries from the menu.
-
-**A command runs on the server, and only its edit is accepted.** An action's command is sent as `workspace/executeCommand`, after its edit if it has one, as the protocol orders them. It is sent only if the server lists it in `executeCommandProvider.commands`; a command the server did not offer is declined by name.
-
-A server carries out a command by sending the editor a `workspace/applyEdit` request before it answers. deco applies such a request **only while a command it sent is unanswered**, through the same checks as a rename, and answers whether it was applied. A request that arrives at any other time is an edit no user action asked for, and is answered `applied: false` without changing anything. The capability `workspace.applyEdit` is declared so that servers send command edits this way.
-
-## Rename
-
-![F2 renaming a symbol across two files, one of them not open, undone with ctrl+z](img/rename.svg)
-
-`F2` renames the symbol under the caret in every location the server reports. The key requires `editorHasRenameProvider`, so it does not resolve with a server that cannot rename. The prompt opens with the current name selected: typing replaces it, and `end` keeps it so you can add a suffix. Accepting the unchanged name is refused without sending a request, because an edit per occurrence that changes nothing would mark every file that mentions the symbol dirty.
-
-Rename was the first feature in deco to use a **`WorkspaceEdit`**: one change across any number of documents. A partially applied rename leaves a project that does not build, which is worse than no rename. The whole edit is therefore validated before any part of it is applied:
-
-- **Every URI must resolve to a file.** A server-specific scheme or an `untitled:` document causes the edit to be rejected; it is not skipped.
-- **Every version stated by the server must still be current.** Positions are valid only for the text they were computed from, so a response that arrives after a keystroke has moved lines is rejected with a message. A server using the older `changes` form states no versions, so there is nothing to check and the edit is applied without a version check.
-- **Every document's edits must be applicable.** Overlapping ranges are detected at this step, using the same batched, back-to-front transaction as formatting.
-
-Only then is anything written, and from that point nothing can fail.
-
-**Rename opens affected files as unsaved tabs.** A rename usually changes mostly files that are not open. VS Code writes those to disk; deco opens them as tabs with unsaved changes, and the status line reports how many. There are two reasons. deco's core performs no I/O, which allows all editing behaviour to be tested without a terminal or a filesystem. deco also does not rewrite files you have not seen unless you save them. `ctrl+k s` saves them; `ctrl+z` reverts the changes.
-
-**One `ctrl+z` undoes the whole rename** from any of the affected files, because every document records its part under one shared undo step. If you type in one of those files first, that input is undone separately. The shared step remains below it and is undone after the later edits.
-
-A server that requests a file to be **created, renamed or deleted** as part of the change is refused with a message naming the operation. rust-analyzer does this when you rename a module. These operations arrive together with text edits that depend on them, so applying only the text edits could leave text references inconsistent with the filesystem.
-
-## Configuring a server
-
-`deco.lsp.servers` is keyed by server identifier, and each definition lists the languages it serves. It uses deco's own namespace because VS Code has no equivalent setting; in VS Code, a server is provided by an extension.
+組み込み既定として `rust-analyzer` (Rust)、`typescript-language-server` (TypeScript/JavaScript)、`gopls` (Go)、`pyright` (Python)、`clangd` (C/C++)、`nil` (Nix)、`zls` (Zig) を定義しています。`deco.lsp.servers` にユーザー定義を追加すると同じ言語の組み込み定義より優先されます。
 
 ```jsonc
 {
@@ -197,41 +101,14 @@ A server that requests a file to be **created, renamed or deleted** as part of t
       "command": "rust-analyzer",
       "args": [],
       "initializationOptions": { "cargo": { "features": "all" } }
-    },
-    "pylsp": {
-      "languages": ["python"],
-      "command": "pylsp",
-      "args": ["--check-parent-process"]
     }
   }
 }
 ```
 
-A definition you supply takes precedence over the built-in definition for the same language, even when the identifiers differ. Otherwise the default would override a configured server without notice.
+**workspace 設定 (`.vscode/settings.json` / `.deco/settings.json`) およびリモート `machine-settings.json` 内のサーバ定義は実行されません。** リポジトリを開いたりリモートホストへ接続したりしただけで任意プログラムが起動することを防ぐため、信頼境界外の定義は拒否して問題リストに記録し、信頼済みの候補（ユーザー設定または組み込み定義）へフォールバックします。
 
-The command and its arguments are passed as a list and never as a shell string,
-so nothing in them is interpreted by a shell.
+## 現在の制約
 
-**A server defined by workspace settings is refused, with a message naming it.** Otherwise a cloned repository could run a program of its choosing as soon as you open a file in it. The editor reports which server it refused and why, and falls back to the next candidate for that language, so a repository cannot disable the feature by defining a server that you then refuse.
-
-**The same applies to a server defined by a remote.** A remote session's `machine-settings.json` is stored where anyone with an account on that machine can write it, and connecting to a machine does not mean trusting every file on it. A definition from that file is therefore refused and reported in the same way as a workspace definition. This prevents a remote machine from choosing programs that run when you connect. See [Settings that belong to the machine](remote.md#settings-that-belong-to-the-machine).
-
-The refusal is recorded in the problem list, which `deco --print-config` prints and `F8` navigates, whether or not another server started for that language. It is also shown in the status bar when no server started, because the status bar has nothing else to report for language servers in that case.
-
-There is **no option to trust a repository once.** VS Code has Workspace Trust, but deco would need to store that decision, and it [does not write configuration files](configuration.md#colour-themes) by design. To run a repository's own server, review the definition and copy it into your user settings. Workspace Trust makes that review easy to skip.
-
-## Not built yet
-
-`workspace/executeCommand` is sent only for a code action. Commands from code lenses or completion items are not run, because neither is shown.
-
-`textDocument/codeLens`, `textDocument/inlayHint` and `textDocument/documentHighlight` are not requested. Each needs a display element the editor does not have yet: a line above the code, non-text content within a line, and a second kind of selection highlight.
-
-`textDocument/prepareRename` is not sent. This request asks a server whether a position can be renamed *before* the user is prompted for a new name. deco prompts first and reports the server's refusal if there is one, so the user sees an unnecessary prompt when the position cannot be renamed.
-
-Only the document on screen is synchronised with the server. A rename that opens
-other files leaves those tabs unsaved and unknown to the server, so its answers
-about them are based on what is still on disk until you save.
-
-A server that asks for incremental sync (`textDocumentSync.change: 2`) receives the ranges that changed. The document records each edit as it is applied, last change first within one edit, so that every range means the text the previous one left, as the protocol requires; a test replays the recorded ranges over hundreds of random edits, including several carets and characters outside the BMP, and compares the result with the editor's text. The whole text is sent instead after an undo or a redo, which the document does not record as ranges, after a notification that failed to send, after more than 1024 edits without a notification, and to a server that asked for full syncs. Semantic tokens are requested for the whole document: `textDocument/semanticTokens/full/delta` requires keeping and patching the previous result, while a full request after each edit is correct without it.
-
-Go-to-definition across files opens a new tab, or switches to the tab that already holds the file; see [Tabs](tabs.md). When a server returns several results, they are shown in the same list as references instead of deco choosing one.
+- `codeLens`、`inlayHint`、`documentHighlight`、`prepareRename` は未要求です。
+- サーバとリアルタイム同期するのは現在アクティブなドキュメントのみです（増分同期 `textDocumentSync.change: 2` に対応）。

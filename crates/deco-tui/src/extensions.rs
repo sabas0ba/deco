@@ -54,6 +54,89 @@ const READY_TIMEOUT_CONTAINER: Duration = Duration::from_secs(600);
 /// How many lines of an extension's own output to keep.
 const LOG_LINES: usize = 200;
 
+/// Setting keys controlling the extension host and AI feature policy.
+pub const HOST_ENABLED_KEY: &str = "extensions.host.enabled";
+/// Maximum milliseconds to wait for a bare-process extension host's `$/ready`.
+pub const HOST_STARTUP_TIMEOUT_KEY: &str = "extensions.host.startupTimeoutMs";
+/// V8 heap ceiling in megabytes for each extension host process.
+pub const HOST_MAX_OLD_SPACE_KEY: &str = "extensions.host.maxOldSpaceSizeMb";
+/// Setting that disables all AI / chat extension contributions and activation.
+pub const CHAT_DISABLE_AI_KEY: &str = "chat.disableAIFeatures";
+
+fn trusted_value<'a>(
+    settings: &'a deco_config::Settings,
+    key: &str,
+) -> Option<&'a serde_json::Value> {
+    settings
+        .layer(deco_config::Scope::User)
+        .and_then(|layer| layer.get(key))
+        .or_else(|| {
+            settings
+                .layer(deco_config::Scope::Default)
+                .and_then(|layer| layer.get(key))
+        })
+}
+
+/// Whether `chat.disableAIFeatures` is enabled in any active settings layer.
+///
+/// Unlike sandbox settings, a workspace *is* allowed to set `chat.disableAIFeatures: true`
+/// to disable AI extensions for a repository; if the user disabled AI in user
+/// settings, a workspace cannot re-enable it.
+pub fn ai_disabled(settings: &deco_config::Settings) -> bool {
+    let user_disabled = trusted_value(settings, CHAT_DISABLE_AI_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    user_disabled
+        || settings
+            .get_bool(CHAT_DISABLE_AI_KEY, None)
+            .unwrap_or(false)
+}
+
+/// Whether `extensions.host.enabled` permits starting extension host processes.
+///
+/// Read from trusted scopes (`User` and `Default`) only.
+pub fn host_enabled(settings: &deco_config::Settings) -> bool {
+    trusted_value(settings, HOST_ENABLED_KEY)
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(true)
+}
+
+/// Resource limits for an extension host process, read from trusted scopes only.
+pub fn host_limits(settings: &deco_config::Settings) -> HostLimits {
+    let defaults = HostLimits::default();
+    let max_old_space_mb = trusted_value(settings, HOST_MAX_OLD_SPACE_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .map(|mb| mb.clamp(64, 16_384))
+        .unwrap_or(defaults.max_old_space_mb);
+    let startup_timeout_ms = trusted_value(settings, HOST_STARTUP_TIMEOUT_KEY)
+        .and_then(serde_json::Value::as_u64)
+        .map(|ms| ms.clamp(500, 600_000))
+        .unwrap_or(defaults.startup_timeout_ms);
+    HostLimits {
+        max_old_space_mb,
+        startup_timeout_ms,
+        max_pending_requests: defaults.max_pending_requests,
+    }
+}
+
+/// Reports any untrusted scopes (`Workspace`, `Folder`, `Remote`) that attempted
+/// to override `extensions.host.*` settings.
+pub fn untrusted_host_overrides(settings: &deco_config::Settings) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for key in [
+        HOST_ENABLED_KEY,
+        HOST_STARTUP_TIMEOUT_KEY,
+        HOST_MAX_OLD_SPACE_KEY,
+    ] {
+        for scope in sandbox::overridden_by(settings, key) {
+            warnings.push(format!(
+                "{scope:?} settings tried to set `{key}` and were ignored"
+            ));
+        }
+    }
+    warnings
+}
+
 /// Everything found under `roots`, in the order the roots were given.
 ///
 /// A directory that is not an extension is skipped without a message, because
@@ -112,6 +195,22 @@ pub fn rows(catalogue: &Catalogue) -> Vec<PaletteEntry> {
     catalogue
         .contributed_commands()
         .into_iter()
+        .map(|(extension, command)| PaletteEntry {
+            id: command.command.clone(),
+            title: command.label(),
+            at: None,
+            detail: Some(extension.label.clone()),
+        })
+        .collect()
+}
+
+/// Palette rows for installed extensions, filtered by `chat.disableAIFeatures`.
+pub fn rows_for(catalogue: &Catalogue, settings: &deco_config::Settings) -> Vec<PaletteEntry> {
+    let hide_ai = ai_disabled(settings);
+    catalogue
+        .contributed_commands()
+        .into_iter()
+        .filter(|(extension, _)| !(hide_ai && extension.ai))
         .map(|(extension, command)| PaletteEntry {
             id: command.command.clone(),
             title: command.label(),
@@ -550,6 +649,18 @@ impl Hosts {
         let Some(owner) = self.catalogue.owner_of(command) else {
             return false;
         };
+        if owner.ai && ai_disabled(&session.settings) {
+            let why = format!("{} is disabled by {CHAT_DISABLE_AI_KEY}", owner.label);
+            self.note(&why);
+            session.status = Some(why);
+            return true;
+        }
+        if !host_enabled(&session.settings) {
+            let why = format!("the extension host is disabled by {HOST_ENABLED_KEY}");
+            self.note(&why);
+            session.status = Some(why);
+            return true;
+        }
         let id = owner.id.clone();
         let label = owner.label.clone();
 
@@ -582,10 +693,21 @@ impl Hosts {
 
     /// Starts the host for one extension.
     fn start(&mut self, id: &str, session: &Session) -> Result<(), String> {
+        if !host_enabled(&session.settings) {
+            return Err(format!(
+                "the extension host is disabled by {HOST_ENABLED_KEY}"
+            ));
+        }
         let extension = self
             .catalogue
             .by_id(id)
             .ok_or_else(|| format!("{id} is not installed"))?;
+        if extension.ai && ai_disabled(&session.settings) {
+            return Err(format!(
+                "{} is disabled by {CHAT_DISABLE_AI_KEY}",
+                extension.label
+            ));
+        }
         if extension.main.is_none() {
             // A theme reaching this point means the catalogue and this module
             // disagree about what can run. Report it instead of hiding it.
@@ -616,6 +738,7 @@ impl Hosts {
             .and_then(Path::parent)
             .ok_or_else(|| format!("{} is not inside a host directory", bootstrap.display()))?
             .to_path_buf();
+        let limits = host_limits(&session.settings);
         let config = HostConfig {
             node,
             bootstrap,
@@ -624,7 +747,7 @@ impl Hosts {
             // Other extensions are not included either.
             readable_roots: vec![host_root, extension.root.clone()],
             cwd: extension.root.clone(),
-            limits: HostLimits::default(),
+            limits,
             node_permission_model: true,
             allow_code_generation: false,
         };
@@ -643,9 +766,10 @@ impl Hosts {
         }
 
         let host = Host::spawn(&prepared.spec).map_err(|error| error.to_string())?;
+        let configured_timeout = Duration::from_millis(limits.startup_timeout_ms);
         let timeout = match prepared.sandbox {
-            Sandbox::Container => READY_TIMEOUT_CONTAINER,
-            Sandbox::Process => READY_TIMEOUT,
+            Sandbox::Container => READY_TIMEOUT_CONTAINER.max(configured_timeout),
+            Sandbox::Process => configured_timeout.max(READY_TIMEOUT.min(configured_timeout)),
         };
         // Read from the user's setting: `prompt` asks, `allow` grants a declared
         // capability without asking, and `deny` refuses without asking.
@@ -1519,6 +1643,9 @@ impl Drop for Hosts {
 /// sandbox must always be discoverable. The configuration dump is where users
 /// look for it.
 pub fn sandbox_summary(settings: &deco_config::Settings) -> String {
+    if !host_enabled(settings) {
+        return format!("disabled ({HOST_ENABLED_KEY} is false)");
+    }
     match sandbox::policy(settings) {
         Sandbox::Process => "process (no container; asked for explicitly)".to_owned(),
         Sandbox::Container => {

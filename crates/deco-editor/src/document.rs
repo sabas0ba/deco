@@ -12,7 +12,8 @@ pub fn language_for_path(path: &Path) -> Option<&'static str> {
     let name = path.file_name()?.to_str()?;
     let by_name = match name {
         "Cargo.toml" | "Cargo.lock" => Some("toml"),
-        "Makefile" | "makefile" | "GNUmakefile" => Some("makefile"),
+        "flake.lock" => Some("json"),
+        "Makefile" | "makefile" | "GNUmakefile" | "Justfile" | "justfile" => Some("makefile"),
         "Dockerfile" => Some("dockerfile"),
         _ => None,
     };
@@ -30,7 +31,11 @@ pub fn language_for_path(path: &Path) -> Option<&'static str> {
         "go" => "go",
         "c" | "h" => "c",
         "cc" | "cpp" | "cxx" | "hpp" => "cpp",
+        "cs" => "csharp",
         "java" => "java",
+        "scala" | "sc" => "scala",
+        "zig" => "zig",
+        "nix" => "nix",
         "rb" => "ruby",
         "sh" | "bash" | "zsh" => "shellscript",
         "json" => "json",
@@ -69,6 +74,7 @@ const MAX_SYNC_CHANGES: usize = 1024;
 /// matches the list a user sees.
 pub const LANGUAGES: &[(&str, &str)] = &[
     ("c", "C"),
+    ("csharp", "C#"),
     ("cpp", "C++"),
     ("css", "CSS"),
     ("dockerfile", "Dockerfile"),
@@ -82,10 +88,12 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("lua", "Lua"),
     ("makefile", "Makefile"),
     ("markdown", "Markdown"),
+    ("nix", "Nix"),
     ("plaintext", "Plain Text"),
     ("python", "Python"),
     ("ruby", "Ruby"),
     ("rust", "Rust"),
+    ("scala", "Scala"),
     ("shellscript", "Shell Script"),
     ("sql", "SQL"),
     ("toml", "TOML"),
@@ -93,6 +101,7 @@ pub const LANGUAGES: &[(&str, &str)] = &[
     ("typescriptreact", "TypeScript React"),
     ("xml", "XML"),
     ("yaml", "YAML"),
+    ("zig", "Zig"),
 ];
 
 /// What to call `language`, or the identifier itself if deco has no name for it.
@@ -111,8 +120,10 @@ pub fn language_title(language: &str) -> &str {
 pub fn line_comment_token(language: Option<&str>) -> Option<&'static str> {
     Some(match language? {
         "rust" | "typescript" | "typescriptreact" | "javascript" | "javascriptreact" | "go"
-        | "c" | "cpp" | "java" | "css" | "jsonc" => "//",
-        "python" | "shellscript" | "yaml" | "toml" | "ruby" | "makefile" | "dockerfile" => "#",
+        | "c" | "cpp" | "csharp" | "java" | "scala" | "zig" | "css" | "jsonc" => "//",
+        "python" | "shellscript" | "yaml" | "toml" | "ruby" | "makefile" | "dockerfile" | "nix" => {
+            "#"
+        }
         "lua" | "sql" => "--",
         _ => return None,
     })
@@ -141,7 +152,9 @@ pub fn line_comment_token(language: Option<&str>) -> Option<&'static str> {
 pub fn block_comment_tokens(language: Option<&str>) -> Option<(&'static str, &'static str)> {
     Some(match language? {
         "rust" | "typescript" | "typescriptreact" | "javascript" | "javascriptreact" | "go"
-        | "c" | "cpp" | "java" | "css" | "jsonc" | "sql" => ("/*", "*/"),
+        | "c" | "cpp" | "csharp" | "java" | "scala" | "nix" | "css" | "jsonc" | "sql" => {
+            ("/*", "*/")
+        }
         "html" | "xml" | "markdown" => ("<!--", "-->"),
         "lua" => ("--[[", "]]"),
         "python" => ("\"\"\"", "\"\"\""),
@@ -180,8 +193,8 @@ pub fn bracket_pairs(language: Option<&str>) -> &'static [(char, char)] {
     match language {
         // A backtick starts a template literal in these languages.
         Some("typescript" | "typescriptreact" | "javascript" | "javascriptreact") => BACKTICK,
-        // Here `'` is a lifetime, an apostrophe, or a tag delimiter.
-        Some("rust" | "markdown" | "html" | "xml") => BRACKETS,
+        // Here `'` is a lifetime, a Nix prime identifier, an apostrophe, or a tag delimiter.
+        Some("rust" | "nix" | "markdown" | "html" | "xml") => BRACKETS,
         Some(_) | None => WITH_APOSTROPHE,
     }
 }
@@ -478,6 +491,56 @@ impl Document {
     /// The string one indent level inserts in this document.
     pub fn indent_unit(&self) -> String {
         self.settings.indent_unit()
+    }
+
+    /// Removes trailing horizontal whitespace (`' '` and `'\t'`) from every
+    /// line as one undo step, clamping selections in `view` and returning how
+    /// many lines changed.
+    pub fn trim_trailing_whitespace(&mut self, view: &mut View, now_ms: u64) -> usize {
+        let mut changes = Vec::new();
+        for line in 0..self.buffer.line_count() {
+            let text = line_text(&self.buffer, line);
+            let trimmed = text.trim_end_matches([' ', '\t']);
+            if trimmed.len() == text.len() {
+                continue;
+            }
+            let from_utf16: u32 = trimmed.chars().map(|c| c.len_utf16() as u32).sum();
+            let to_utf16: u32 = text.chars().map(|c| c.len_utf16() as u32).sum();
+            changes.push(deco_core::Change::delete(deco_core::Range::new(
+                Position::new(line as u32, from_utf16),
+                Position::new(line as u32, to_utf16),
+            )));
+        }
+        let count = changes.len();
+        if count == 0 {
+            return 0;
+        }
+        let Ok(transaction) = Transaction::new(changes) else {
+            return 0;
+        };
+        let before = view.selections.clone();
+        let inverse = self.apply(&transaction);
+        self.auto_whitespace.clear();
+        let clamped: Vec<deco_core::Selection> = before
+            .iter()
+            .map(|s| {
+                deco_core::Selection::new(
+                    self.buffer.clamp_position(s.anchor),
+                    self.buffer.clamp_position(s.active),
+                )
+            })
+            .collect();
+        let after = SelectionSet::from_vec(clamped, before.primary_index());
+        view.selections = after.clone();
+        self.history.record(
+            inverse,
+            deco_core::EditKind::Discrete,
+            before,
+            after,
+            now_ms,
+        );
+        self.dirty = true;
+        count
     }
 }
 

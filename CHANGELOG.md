@@ -1,63 +1,62 @@
 # Changelog
 
-Notable changes per release, newest first. The heading text is what a release's
-notes are built from — see `cargo xtask release-notes`.
+リリースごとの主な変更履歴を新しい順に記載します。各バージョン見出し配下の本文は `cargo xtask release-notes` によって GitHub Releases のノートとしてそのまま出力されます。
+
+## Unreleased
+
+### CLI・ワークスペース・開発環境
+
+- ローカル編集でも `--workspace <DIR>` をサポートし、ファイル引数を指定せずにプロジェクトルートを開いて Quick Open、Explorer、全文検索、`.vscode/settings.json` 読み込みを利用可能にした。
+- `-g` / `--goto` オプションおよび `file:line[:column]` 形式のファイル引数をサポートし、指定行・列にカーソルを移動した状態で開けるようにした。
+- Quick Open (`ctrl+p`) で `file:line[:column]` 指定およびアクティブファイル内の `:line[:column]` ジャンプに対応した。
+- Nix 環境向けの開発環境定義 `shell.nix` を追加した。
+
+### 設定・キーバインド・表示
+
+- `workbench.action.openSettings` (`ctrl+,`) および `workbench.action.openGlobalKeybindings` (`ctrl+k ctrl+s`) を実装し、ユーザー設定ファイルのオープンと保存時 (`ctrl+s`) の即時ホットリロードに対応した。
+- Zen Mode (`ctrl+k z`, `workbench.action.toggleZenMode`, `inZenMode` コンテキストキー) と、GPU フロントエンド向けのズーム操作 (`ctrl+=`, `ctrl+-`, `ctrl+0`, `workbench.action.zoomIn` / `zoomOut` / `zoomReset`) を実装した。
+- `files.trimTrailingWhitespace` による保存時の末尾空白自動削除と、`workbench.action.editor.changeEOL` による改行コード (LF / CRLF) 切替および CRLF 表示を追加した。
+- `editor.tabCompletion` (`"on"`, `"onlySnippets"`, `"off"`) による `Tab` キーでのユーザースニペット展開に対応した。
+
+### 編集・タブ・マウス・Git・拡張機能・言語対応
+
+- 行結合 (`joinLines`)、行ソート (`sortLinesAscending` / `sortLinesDescending`)、大文字・小文字変換 (`transformToUppercase` / `transformToLowercase`)、選択複製 (`duplicateSelection`)、インデント変換 (`indentationToSpaces` / `indentationToTabs`)、末尾空白削除 (`trimTrailingWhitespace`) を追加した。
+- タブ一括クローズ (`closeOtherEditors`, `closeSavedEditors`, `closeAllEditors`)、パスコピー (`copyFilePath`, `copyRelativeFilePath`)、中クリックによるタブクローズを追加した。
+- コマンドパレット・Quick Open 等の prompt リスト、Source Control ビュー、Problems ビューでのマウスホイールスクロールに対応した。
+- Git 連携に `git.unstageAll` と、実行直前の `git status` 再検証および確認入力を伴う `git.cleanAll` (全未ステージ変更の破棄) を追加した。
+- `chat.disableAIFeatures` による AI 拡張機能のコマンド非表示・起動拒否、ならびに `extensions.host.enabled`、`extensions.host.startupTimeoutMs`、`extensions.host.maxOldSpaceSizeMb` の適用を実装した。
+- シンタックスハイライトに Nix、C#、Scala、Zig を追加し、組み込み LSP 定義に `clangd`、`nil`、`zls` を追加した。
+- 全ドキュメントを技術文書調の日本語に刷新した。
 
 ## 0.1.0
 
-The first release. deco reads your existing VS Code configuration and means the
-same thing by it, runs in a terminal or a GPU-accelerated window, and runs VS
-Code extensions in a Node process that has had its ambient authority taken away.
+初回リリース。VS Code の `settings.json`、`keybindings.json`、カラー theme を互換の優先順位で読み込み、ターミナル (TUI) または GPU ウィンドウ (GUI) 上で動作するテキストエディタ、および capability broker により権限を制限した Node 製拡張機能ホストを実装しました。
 
-**This is an early release.** The compatibility layers — the parts that decide
-whether VS Code compatibility is achievable at all — are implemented and tested,
-and the editor is usable for editing files. Several headline features are not
-built; the README's *What is not built yet* section is explicit about which, and
-each documentation page says what its own feature does not do.
+開発初期段階のリリースであり、設定互換レイヤ・基本編集・LSP・リモート接続・拡張機能サンドボックスの基盤を対象としています。機能ごとの対応範囲と制約は `README.md` および `docs/` の各ページに記載しています。
 
-### Configuration, meant the way VS Code means it
+### 設定互換レイヤ
 
-- `settings.json` and `keybindings.json` are read from the places VS Code reads
-  them, layered default < user < remote < workspace < folder, with JSONC
-  comments and trailing commas.
-- Colour themes load from VS Code theme files, including the ones inside
-  installed extensions.
-- `deco --print-config` prints what was resolved and where each problem came
-  from, which is the quickest answer to "why is my setting not applying".
+- VS Code と同一の配置場所および優先順位 (`Default < User < Remote < Workspace < Folder`) で JSONC 形式の `settings.json` と `keybindings.json` を読み込む。
+- インストール済み拡張機能内のテーマを含む VS Code カラー theme ファイルを読み込む。
+- `deco --print-config` により解決後の設定値と設定上の問題箇所を一覧出力する。
 
-### Editing
+### 編集機能
 
-Rope-backed buffers, multiple cursors, block and line comments, word wrap,
-undo and redo, tabs and splits, find and replace, quick open, go to line and
-symbol, and project-wide search.
+- rope ベースのテキストバッファ、マルチカーソル、行・ブロックコメント、折り返し、undo/redo、タブと画面分割、ファイル内検索・置換、Quick Open、行・シンボル移動、workspace 横断検索を実装した。
 
-### Language servers
+### Language Server (LSP)
 
-Diagnostics, hover, go to definition, references, document symbols, completion,
-semantic tokens and formatting, from the servers named in your own settings.
+- ユーザー設定で許可されたサーバに対し、診断、hover、定義移動、参照検索、ドキュメントシンボル、補完、semantic tokens、整形を実装した。
 
-### Extensions
+### 拡張機能
 
-A Node extension host with a `vscode` API shim, run under a capability broker:
-an extension declares what it wants, the declaration is a ceiling rather than a
-grant, and anything it has not been granted is refused **by name** rather than
-answered with a plausible empty value. Decisions are asked about, remembered per
-extension version, and can be taken back from the command palette.
+- capability broker 配下で動作する Node 拡張機能ホストと `vscode` API shim を実装した。マニフェストの capability 宣言を上限として扱い、未許可の操作は空値で代替せず明示的に拒否する。許可判断は拡張機能のバージョン単位で保存され、コマンドパレットから取り消し可能とした。
 
-### Remote development
+### リモート開発
 
-`--remote ssh-remote+host`, `wsl+Distro` and `dev-container+id`: open, edit and
-save files on another machine, search it, forward a port from it, and run
-language servers and extension file access where the files are. `--remote-install`
-puts deco on a remote that has none, when asked, and only when it can run there.
+- `--remote ssh-remote+host`、`wsl+Distro`、`dev-container+id` によるリモートファイルの閲覧・編集・保存、全文検索、ポート転送、リモート側での LSP 実行および拡張機能ファイルアクセスを実装した。`--remote-install` 指定時のみリモート環境へバイナリを配置する。
 
-### Known limits
+### 0.1.0 時点の制限事項
 
-- No rename or code actions; no diff view; no integrated terminal.
-- The supported extension API is limited: no editor state, quick pick, tree views,
-  webviews or debug adapters, and `process`, `net`, `env`, `secrets` and
-  `openExternal` are brokered and then refused because nothing implements them.
-- Extension hosts always run on the local machine, so a remote session cannot
-  run a project's own tools through an extension.
-- Provisioning a remote of a *different* platform is refused rather than guessed
-  at.
+- 拡張機能 API の対応範囲はコマンド登録、メッセージ表示、`workspace.fs`、`workspace.applyEdit` に限定され、エディタ状態参照、Quick Pick、Tree View、Webview、Debug Adapter、ならびに `process`・`network`・`env`・`secrets`・`openExternal` は未接続のため拒否される。
+- 拡張機能ホストは常にローカルマシン上で動作する。

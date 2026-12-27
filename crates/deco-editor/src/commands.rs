@@ -39,6 +39,15 @@ impl Clipboard for MemoryClipboard {
     }
 }
 
+/// Which user configuration file a preference command opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigFileKind {
+    /// `settings.json`.
+    Settings,
+    /// `keybindings.json`.
+    Keybindings,
+}
+
 /// What the frontend should do after a command ran.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
@@ -249,6 +258,9 @@ pub enum Outcome {
     /// [`Session::file_operation_failed`](crate::Session::file_operation_failed),
     /// which removes the entry from the stack.
     FileOperation(crate::files::Operation),
+    /// The frontend should open the user's configuration file in an editor tab,
+    /// seeding an empty JSON structure if the file does not exist on disk yet.
+    OpenConfigFile(ConfigFileKind),
 }
 
 /// The title of a command deco binds but has not built, if `id` is one.
@@ -327,23 +339,9 @@ impl PaletteEntry {
 ///
 /// An identifier is removed from this list when the feature is implemented.
 pub const PENDING: &[(&str, &str)] = &[
-    ("workbench.action.toggleZenMode", "Zen Mode"),
-    // Needs a font size the frontend can change. The terminal frontend does not
-    // control the font size.
-    ("workbench.action.zoomIn", "Zoom In"),
-    ("workbench.action.zoomOut", "Zoom Out"),
-    ("workbench.action.zoomReset", "Reset Zoom"),
-    // Needs a change of workspace root, which the file walk, the search and the
-    // language servers all depend on.
+    // Needs a live change of workspace root across file walk, search and LSP.
     ("workbench.action.files.openFolder", "Open Folder"),
-    // Needs an editor for settings files, which deco reads but never writes.
-    ("workbench.action.openSettings", "Open Settings"),
-    (
-        "workbench.action.openGlobalKeybindings",
-        "Open Keyboard Shortcuts",
-    ),
-    // Remote connections are configured through CLI arguments. An interactive
-    // connection menu is not implemented.
+    // Remote connections are configured through CLI arguments.
     ("deco.remote.showMenu", "Remote Menu"),
 ];
 
@@ -373,7 +371,9 @@ pub const PALETTE: &[(&str, &str)] = &[
     ("git.stage", "Git: Stage Changes"),
     ("git.stageAll", "Git: Stage All Changes"),
     ("git.unstage", "Git: Unstage Changes"),
+    ("git.unstageAll", "Git: Unstage All Changes"),
     ("git.clean", "Git: Discard Changes"),
+    ("git.cleanAll", "Git: Discard All Changes"),
     ("git.commit", "Git: Commit"),
     ("git.checkout", "Git: Checkout to..."),
     ("git.refresh", "Git: Refresh"),
@@ -486,10 +486,64 @@ pub const PALETTE: &[(&str, &str)] = &[
         "workbench.action.editor.changeEncoding",
         "Change File Encoding",
     ),
+    (
+        "workbench.action.editor.changeEOL",
+        "Change End of Line Sequence",
+    ),
+    (
+        "workbench.action.openSettings",
+        "Preferences: Open User Settings (JSON)",
+    ),
+    (
+        "workbench.action.openGlobalKeybindings",
+        "Preferences: Open Keyboard Shortcuts (JSON)",
+    ),
+    ("workbench.action.toggleZenMode", "View: Toggle Zen Mode"),
+    ("workbench.action.zoomIn", "View: Zoom In"),
+    ("workbench.action.zoomOut", "View: Zoom Out"),
+    ("workbench.action.zoomReset", "View: Reset Zoom"),
     ("workbench.action.quit", "Quit"),
     ("workbench.action.nextEditor", "Next Editor"),
     ("workbench.action.previousEditor", "Previous Editor"),
     ("workbench.action.closeActiveEditor", "Close Editor"),
+    (
+        "workbench.action.closeOtherEditors",
+        "View: Close Other Editors",
+    ),
+    (
+        "workbench.action.closeSavedEditors",
+        "View: Close Saved Editors in Group",
+    ),
+    (
+        "workbench.action.closeAllEditors",
+        "View: Close All Editors",
+    ),
+    ("copyFilePath", "Copy Path of Active File"),
+    ("copyRelativeFilePath", "Copy Relative Path of Active File"),
+    (
+        "editor.action.trimTrailingWhitespace",
+        "Trim Trailing Whitespace",
+    ),
+    (
+        "editor.action.indentationToSpaces",
+        "Convert Indentation to Spaces",
+    ),
+    (
+        "editor.action.indentationToTabs",
+        "Convert Indentation to Tabs",
+    ),
+    ("editor.action.joinLines", "Join Lines"),
+    ("editor.action.sortLinesAscending", "Sort Lines Ascending"),
+    ("editor.action.sortLinesDescending", "Sort Lines Descending"),
+    (
+        "editor.action.transformToUppercase",
+        "Transform to Uppercase",
+    ),
+    (
+        "editor.action.transformToLowercase",
+        "Transform to Lowercase",
+    ),
+    ("editor.action.duplicateSelection", "Duplicate Selection"),
     (
         "workbench.action.files.newUntitledFile",
         "New Untitled File",
@@ -670,6 +724,37 @@ pub fn execute(ctx: &mut Context<'_>, command: &str, args: Option<&Value>) -> Ou
             if !text.is_empty() {
                 insert_text(ctx, &text);
             }
+            Outcome::Handled
+        }
+        "editor.action.trimTrailingWhitespace" => {
+            let trimmed = ctx.document.trim_trailing_whitespace(ctx.view, ctx.now_ms);
+            if trimmed == 0 {
+                Outcome::Message("no trailing whitespace to trim".to_owned())
+            } else {
+                Outcome::Message(format!(
+                    "trimmed trailing whitespace on {trimmed} line{}",
+                    if trimmed == 1 { "" } else { "s" }
+                ))
+            }
+        }
+        "editor.action.indentationToSpaces" => convert_indentation(ctx, true),
+        "editor.action.indentationToTabs" => convert_indentation(ctx, false),
+        "editor.action.joinLines" => {
+            join_lines(ctx);
+            Outcome::Handled
+        }
+        "editor.action.sortLinesAscending" => sort_selected_lines(ctx, false),
+        "editor.action.sortLinesDescending" => sort_selected_lines(ctx, true),
+        "editor.action.transformToUppercase" => {
+            transform_case(ctx, true);
+            Outcome::Handled
+        }
+        "editor.action.transformToLowercase" => {
+            transform_case(ctx, false);
+            Outcome::Handled
+        }
+        "editor.action.duplicateSelection" => {
+            duplicate_selection(ctx);
             Outcome::Handled
         }
         "workbench.action.files.save" => Outcome::Save,
@@ -2038,6 +2123,266 @@ fn move_to_next_match(ctx: &mut Context<'_>) -> Outcome {
     ctx.view
         .reveal_cursor(&ctx.document.buffer, &ctx.document.settings);
     Outcome::Handled
+}
+
+/// Converts leading indentation across every line to spaces or tabs using `tab_size`.
+fn convert_indentation(ctx: &mut Context<'_>, to_spaces: bool) -> Outcome {
+    let tab_size = ctx.document.settings.tab_size.max(1);
+    let before = ctx.view.selections.clone();
+    let mut changes = Vec::new();
+    for line in 0..ctx.document.buffer.line_count() {
+        let text = line_text(&ctx.document.buffer, line as u32);
+        let leading: String = text
+            .chars()
+            .take_while(|c| matches!(c, ' ' | '\t'))
+            .collect();
+        if leading.is_empty() {
+            continue;
+        }
+        let mut columns = 0usize;
+        for c in leading.chars() {
+            if c == '\t' {
+                columns += tab_size - (columns % tab_size);
+            } else {
+                columns += 1;
+            }
+        }
+        let replacement = if to_spaces {
+            " ".repeat(columns)
+        } else {
+            let tabs = columns / tab_size;
+            let remainder = columns % tab_size;
+            format!("{}{}", "\t".repeat(tabs), " ".repeat(remainder))
+        };
+        if replacement != leading {
+            let end_utf16 = leading.chars().count() as u32;
+            changes.push(Change::replace(
+                Range::new(
+                    Position::new(line as u32, 0),
+                    Position::new(line as u32, end_utf16),
+                ),
+                replacement,
+            ));
+        }
+    }
+    let changed = changes.len();
+    ctx.document.settings.insert_spaces = to_spaces;
+    ctx.document.indentation_overridden = false;
+    apply_line_changes(ctx, changes, before);
+    let target = if to_spaces { "spaces" } else { "tabs" };
+    if changed == 0 {
+        Outcome::Message(format!("indentation already uses {target}"))
+    } else {
+        Outcome::Message(format!(
+            "converted indentation to {target} on {changed} line{}",
+            if changed == 1 { "" } else { "s" }
+        ))
+    }
+}
+
+/// Joins selected lines (or the current line with the next line) into one line.
+fn join_lines(ctx: &mut Context<'_>) {
+    let before = ctx.view.selections.clone();
+    let buffer = &ctx.document.buffer;
+    let last_line = (buffer.line_count() - 1) as u32;
+    let lines = selected_lines(&before, buffer);
+    let (Some(&first), Some(&last)) = (lines.first(), lines.last()) else {
+        return;
+    };
+    let end_line = if first == last {
+        (first + 1).min(last_line)
+    } else {
+        last.min(last_line)
+    };
+    if first >= end_line {
+        return;
+    }
+
+    let mut joined = line_text(buffer, first);
+    for line in (first + 1)..=end_line {
+        let next = line_text(buffer, line);
+        let trimmed = next.trim_start_matches([' ', '\t']);
+        if !joined.is_empty()
+            && !trimmed.is_empty()
+            && !joined.ends_with([' ', '\t', '(', '[', '{'])
+            && !trimmed.starts_with([')', ']', '}', ',', ';'])
+        {
+            joined.push(' ');
+        }
+        joined.push_str(trimmed);
+    }
+
+    let range = Range::new(
+        Position::new(first, 0),
+        Position::new(end_line, buffer.line_len_utf16(end_line as usize)),
+    );
+    let transaction = Transaction::single(Change::replace(range, joined));
+    let inverse = ctx.document.apply(&transaction);
+    let after = SelectionSet::caret(ctx.document.buffer.clamp_position(before.primary().start()));
+    ctx.view.selections = after.clone();
+    ctx.document
+        .history
+        .record(inverse, EditKind::Discrete, before, after, ctx.now_ms);
+    ctx.document.dirty = true;
+}
+
+/// Sorts the selected lines ascending or descending in one undo step.
+fn sort_selected_lines(ctx: &mut Context<'_>, descending: bool) -> Outcome {
+    let before = ctx.view.selections.clone();
+    let buffer = &ctx.document.buffer;
+    let lines = selected_lines(&before, buffer);
+    let (Some(&first), Some(&last)) = (lines.first(), lines.last()) else {
+        return Outcome::Handled;
+    };
+    if first == last {
+        return Outcome::Message("select at least two lines to sort".to_owned());
+    }
+    let original: Vec<String> = (first..=last).map(|l| line_text(buffer, l)).collect();
+    let mut sorted = original.clone();
+    if descending {
+        sorted.sort_by(|a, b| b.cmp(a));
+    } else {
+        sorted.sort();
+    }
+    if sorted == original {
+        return Outcome::Handled;
+    }
+    let range = Range::new(
+        Position::new(first, 0),
+        Position::new(last, buffer.line_len_utf16(last as usize)),
+    );
+    let transaction = Transaction::single(Change::replace(range, sorted.join("\n")));
+    let inverse = ctx.document.apply(&transaction);
+    let after = SelectionSet::single(Selection::new(
+        Position::new(first, 0),
+        Position::new(last, ctx.document.buffer.line_len_utf16(last as usize)),
+    ));
+    ctx.view.selections = after.clone();
+    ctx.document
+        .history
+        .record(inverse, EditKind::Discrete, before, after, ctx.now_ms);
+    ctx.document.dirty = true;
+    Outcome::Handled
+}
+
+/// Transforms each selection (or word under an empty caret) to upper or lower case.
+fn transform_case(ctx: &mut Context<'_>, upper: bool) {
+    let before = ctx.view.selections.clone();
+    let buffer = &ctx.document.buffer;
+    let mut planned: Vec<(usize, usize, String)> = Vec::new();
+    for selection in before.iter() {
+        let range = if selection.is_empty() {
+            let Some(word) = deco_core::search::word_at(buffer, selection.active) else {
+                continue;
+            };
+            word
+        } else {
+            buffer.clamp_range(selection.range())
+        };
+        let original = buffer.text_in_range(range);
+        let converted = if upper {
+            original.to_uppercase()
+        } else {
+            original.to_lowercase()
+        };
+        if converted != original {
+            planned.push((
+                buffer.position_to_char(range.start),
+                buffer.position_to_char(range.end),
+                converted,
+            ));
+        }
+    }
+    if planned.is_empty() {
+        return;
+    }
+    planned.sort_by_key(|(start, end, _)| (*start, *end));
+    let changes: Vec<Change> = planned
+        .iter()
+        .map(|(start, end, text)| {
+            Change::replace(
+                Range::new(
+                    buffer.char_to_position(*start),
+                    buffer.char_to_position(*end),
+                ),
+                text.clone(),
+            )
+        })
+        .collect();
+    let Ok(transaction) = Transaction::new(changes) else {
+        return;
+    };
+    let inverse = ctx.document.apply(&transaction);
+    let mut selections = Vec::with_capacity(planned.len());
+    let mut delta: isize = 0;
+    for (start, end, text) in &planned {
+        let new_start = (*start as isize + delta) as usize;
+        let len = text.chars().count();
+        selections.push(Selection::new(
+            ctx.document.buffer.char_to_position(new_start),
+            ctx.document.buffer.char_to_position(new_start + len),
+        ));
+        delta += len as isize - (*end - *start) as isize;
+    }
+    let after = SelectionSet::from_vec(selections, 0);
+    ctx.view.selections = after.clone();
+    ctx.document
+        .history
+        .record(inverse, EditKind::Discrete, before, after, ctx.now_ms);
+    ctx.document.dirty = true;
+}
+
+/// Duplicates each non-empty selection immediately after itself, or duplicates
+/// the current line below when every selection is a caret.
+fn duplicate_selection(ctx: &mut Context<'_>) {
+    if ctx.view.selections.iter().all(Selection::is_empty) {
+        copy_lines(ctx, false);
+        return;
+    }
+    let before = ctx.view.selections.clone();
+    let buffer = &ctx.document.buffer;
+    let mut planned: Vec<(usize, usize, String)> = Vec::new();
+    for selection in before.iter() {
+        if selection.is_empty() {
+            continue;
+        }
+        let range = buffer.clamp_range(selection.range());
+        let text = buffer.text_in_range(range);
+        planned.push((
+            buffer.position_to_char(range.start),
+            buffer.position_to_char(range.end),
+            text,
+        ));
+    }
+    if planned.is_empty() {
+        return;
+    }
+    planned.sort_by_key(|(start, end, _)| (*start, *end));
+    let changes: Vec<Change> = planned
+        .iter()
+        .map(|(_, end, text)| Change::insert(buffer.char_to_position(*end), text.clone()))
+        .collect();
+    let Ok(transaction) = Transaction::new(changes) else {
+        return;
+    };
+    let inverse = ctx.document.apply(&transaction);
+    let mut selections = Vec::with_capacity(planned.len());
+    let mut delta: isize = 0;
+    for (_, end, text) in &planned {
+        let len = text.chars().count();
+        let copy_start = (*end as isize + delta) as usize;
+        selections.push(Selection::new(
+            ctx.document.buffer.char_to_position(copy_start),
+            ctx.document.buffer.char_to_position(copy_start + len),
+        ));
+        delta += len as isize;
+    }
+    let after = SelectionSet::from_vec(selections, 0);
+    ctx.view.selections = after.clone();
+    ctx.document
+        .history
+        .record(inverse, EditKind::Discrete, before, after, ctx.now_ms);
+    ctx.document.dirty = true;
 }
 
 #[cfg(test)]
@@ -3542,5 +3887,44 @@ mod tests {
             // searched by title.
             assert_ne!(title, id, "{id} needs a human title");
         }
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_and_indentation_conversion_are_undoable() {
+        let mut h = Harness::new("\tfoo   \n\t\tbar\t\n").at(0, 5);
+        h.run("editor.action.trimTrailingWhitespace");
+        assert_eq!(h.text(), "\tfoo\n\t\tbar\n");
+        h.run("editor.action.indentationToSpaces");
+        assert_eq!(h.text(), "    foo\n        bar\n");
+        assert!(h.document.settings.insert_spaces);
+        h.run("editor.action.indentationToTabs");
+        assert_eq!(h.text(), "\tfoo\n\t\tbar\n");
+        assert!(!h.document.settings.insert_spaces);
+        h.run("undo");
+        assert_eq!(h.text(), "    foo\n        bar\n");
+    }
+
+    #[test]
+    fn join_sort_case_and_duplicate_selection_transform_lines_and_ranges() {
+        let mut h = Harness::new("gamma\n  alpha\nbeta\n").selecting((0, 0), (2, 4));
+        h.run("editor.action.sortLinesAscending");
+        assert_eq!(h.text(), "  alpha\nbeta\ngamma\n");
+        h.run("editor.action.sortLinesDescending");
+        assert_eq!(h.text(), "gamma\nbeta\n  alpha\n");
+
+        h.view.selections = SelectionSet::caret(Position::new(1, 0));
+        h.run("editor.action.joinLines");
+        assert_eq!(h.text(), "gamma\nbeta alpha\n");
+
+        h.view.selections = SelectionSet::caret(Position::new(0, 2));
+        h.run("editor.action.transformToUppercase");
+        assert_eq!(h.text(), "GAMMA\nbeta alpha\n");
+        h.run("editor.action.transformToLowercase");
+        assert_eq!(h.text(), "gamma\nbeta alpha\n");
+
+        h.view.selections =
+            SelectionSet::single(Selection::new(Position::new(0, 0), Position::new(0, 5)));
+        h.run("editor.action.duplicateSelection");
+        assert_eq!(h.text(), "gammagamma\nbeta alpha\n");
     }
 }

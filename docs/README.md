@@ -1,48 +1,43 @@
-# deco documentation
+# deco ドキュメント
 
-A Rust text editor with support for VS Code configuration, keybindings and themes. This directory is the detailed
-reference; the [top-level README](https://github.com/sabas0ba/deco#readme) provides an overview and lists missing features.
+VS Code の設定・keybindings・カラー theme と互換性を持つ Rust 製テキストエディタ `deco` の詳細リファレンスです。全体概要および未実装機能の一覧は[トップレベルの README](https://github.com/sabas0ba/deco#readme) を参照してください。
 
-| Page | What it covers |
+| ページ | 内容 |
 | --- | --- |
-| [Editing](editing.md) | Motion, selection, line and block comments, multiple cursors, undo |
-| [Tabs](tabs.md) | Several documents, one per tab; splitting; what a tab keeps |
-| [Chrome](chrome.md) | The side bar and the panel: `ctrl+b`, `ctrl+j`, layout sizing and keyboard focus |
-| [The file tree](files.md) | Browsing the workspace, opening files and large-file performance |
-| [Git](git.md) | The branch, changed-line marks, side-by-side diffs, and a view that stages and commits — by running the binary rather than linking a library |
-| [Syntax highlighting](highlighting.md) | Scopes, languages, choosing one, and why not tree-sitter |
-| [Find and replace](find-and-replace.md) | `ctrl+f`, `ctrl+h`, `F3`, the multi-cursor find keys, and replacing across the workspace |
-| [Running commands](commands.md) | The command palette, quick open, go to symbol, search in files, go to line |
-| [Language servers](language-servers.md) | Diagnostics, hover, definition, references, completion, symbols, semantic tokens, formatting, rename, code actions |
-| [Snippets](snippets.md) | Fields, variables, transforms, and your own snippet files |
-| [Configuration](configuration.md) | `settings.json`, `keybindings.json`, colour themes, and where they are read from |
-| [Extensions](extensions.md) | Extension capabilities, permission checks and isolation |
-| [Remote](remote.md) | SSH, container and WSL authorities, and which parts are implemented |
-| [Testing](testing.md) | Unit tests, end-to-end scenarios, and what each one is for |
-| [Roadmap](roadmap.md) | Missing features, implementation plans and proposed workspace support |
+| [テキスト編集](editing.md) | カーソル移動、行・ブロックコメント、自動インデント、マルチカーソル、折り返し、undo |
+| [タブと分割](tabs.md) | 複数ドキュメント管理、preview タブ、保存、外部変更検知、画面分割 |
+| [画面領域 (Chrome)](chrome.md) | side bar・panel・Zen Mode のレイアウト計算とキーボードフォーカス |
+| [統合ターミナル](terminal.md) | panel 内シェル実行、プロファイル設定、キー振り分け、VT パーサと描画 |
+| [ファイルツリー](files.md) | workspace の遅延走査、ファイル作成・改名・削除、ツリー専用 undo |
+| [Git 連携](git.md) | status bar 表示、gutter 差分記号、side-by-side diff、stage・unstage・discard・commit・branch 切替 |
+| [シンタックスハイライト](highlighting.md) | TextMate scope 互換 lexer、対応言語、言語モード切替 |
+| [検索と置換](find-and-replace.md) | ファイル内検索・置換、正規表現、workspace 横断一括置換 |
+| [コマンドとナビゲーション](commands.md) | コマンドパレット、Quick Open (`file:line:col` 対応)、シンボル移動、全文検索、行移動 |
+| [Language Server (LSP)](language-servers.md) | 診断、hover、定義・参照ジャンプ、補完、semantic tokens、整形、rename、code action |
+| [スニペット](snippets.md) | タブストップ、変数、正規表現変換、ユーザースニペット、Tab 補完 |
+| [マウス操作](mouse.md) | テキスト・タブ・ツリー・panel・ターミナル・prompt でのクリック、ドラッグ、ホイール操作 |
+| [設定とテーマ](configuration.md) | `settings.json`、`keybindings.json`、文字エンコーディング、カラー theme、設定ホットリロード |
+| [拡張機能とサンドボックス](extensions.md) | 4 層隔離モデル、capability broker、権限管理、AI 機能無効化設定 |
+| [リモート開発](remote.md) | SSH・コンテナ・WSL 接続、リモートサーバの境界制限、ポート転送 |
+| [テスト構成](testing.md) | 単体テスト、E2E シナリオ、コンテナ内 GPU フロントエンド検証 |
+| [ロードマップ](roadmap.md) | 未実装機能、前提条件、段階的な実装計画 |
 
-## About the animations
+## SVG アニメーションの生成と検証
 
-The animations in these pages are generated from deco's renderer:
+各ページのアニメーションは `deco` 自身のレンダラから生成されます。
 
 ```console
-$ cargo xtask docs            # regenerate them
-$ cargo xtask docs --check    # fail if they no longer match the code
+$ cargo xtask docs            # docs/img/*.svg を再生成する
+$ cargo xtask docs --check    # コードとコミット済み SVG の一致を検証する
 ```
 
-`deco_tui::render` calculates a frame from an editor session and terminal size, allowing layout checks without an attached terminal. Scenarios in `xtask/src/docs.rs` send key chords through `Session` and capture the renderer's output. CI runs `--check` to detect differences between generated animations and the committed files.
+`deco_tui::render` はエディタセッションと端末サイズからフレームを純粋関数として計算します。`xtask/src/docs.rs` のシナリオが `Session` にキー入力を送って出力を SVG 化し、CI が `--check` で差分を検出します。GIF ではなくテキスト形式のアニメーション SVG とすることで、追加のエンコーダ依存を持たずに PR 上で差分を検証できます。各フレーム下部のキャプションは、そのフレームを生成したキー入力を示します。
 
-The animations are animated SVG rather than GIF. SVG is text, so changes can be diffed and reviewed in a pull request, and generation needs no encoder dependency or embedded bitmap font. GitHub renders the animation in Markdown.
+## ドキュメントサイトの構成
 
-The caption under each frame is the key that was pressed to produce it.
-
-## About this site
-
-These pages are also published at [sabas0ba.github.io/deco](https://sabas0ba.github.io/deco/). GitHub Pages builds the site directly from this directory, so the site and the Markdown on GitHub have the same content.
-
-The theme is stored in this directory rather than in a gem, in `_layouts/default.html`, `_data/nav.yml` and `assets/css/deco.css`. The palette uses deco's default themes: Default Dark Modern for the dark variant and Default Light Modern for the light variant, both taken from `crates/deco-theme/src/defaults.rs`. The page layout follows the editor layout, with a bar at the top and bottom and an explorer on the left. The site uses only plugins that GitHub Pages enables by default, so there is no separate build or deploy step.
+本ディレクトリの内容は GitHub Pages により [sabas0ba.github.io/deco](https://sabas0ba.github.io/deco/) として公開されます。テーマ定義は外部 gem に依存せず `_layouts/default.html`、`_data/nav.yml`、`assets/css/deco.css` に配置しており、`crates/deco-theme/src/defaults.rs` の `Default Dark Modern` および `Default Light Modern` と同じ配色を使用します。
 
 ```console
 $ cd docs && bundle install
-$ bundle exec jekyll serve    # preview the site at http://127.0.0.1:4000/deco/
+$ bundle exec jekyll serve    # http://127.0.0.1:4000/deco/ でローカルプレビューを起動する
 ```

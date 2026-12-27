@@ -1,14 +1,7 @@
-//! Command-line parsing.
+//! Command-line argument parser for `deco`.
 //!
-//! Hand-written rather than derived. deco's command line is a list of files
-//! and a set of flags, with no subcommands. An argument parser that supports
-//! subcommands, shell completion and coloured help adds about a dozen crates,
-//! including a procedural macro that runs on the build machine. That is not
-//! justified for a flat command line like this one, and a smaller dependency
-//! graph means less code to trust. See deny.toml for the wider policy.
-//!
-//! Flags the derived version accepted keep the same syntax, so existing usage
-//! does not change. [`HELP`] lists the full grammar.
+//! Implemented directly without external CLI parser crates to keep the binary's
+//! dependency graph minimal. [`HELP`] documents the supported flags and syntax.
 
 use std::fmt;
 use std::path::PathBuf;
@@ -42,6 +35,8 @@ impl Frontend {
 pub struct Cli {
     /// Files to open, each in its own tab. Empty starts on an empty buffer.
     pub files: Vec<PathBuf>,
+    /// Parse `[FILE]` arguments as `file[:line[:column]]` and place the cursor there.
+    pub goto: bool,
     /// Which frontend to use.
     pub frontend: Frontend,
     /// Print the resolved configuration and exit.
@@ -180,12 +175,13 @@ Arguments:
   [FILE]...  Files to open, each in its own tab
 
 Options:
+  -g, --goto                 Open files at file[:line[:column]]
       --frontend <FRONTEND>  Which frontend to use [default: tui] [possible values: tui, gui]
       --print-config         Print the resolved configuration and exit
       --clean                Ignore the user's settings.json and keybindings.json
       --server               Run as the headless remote server, not as an editor
       --stdio                Speak the remote protocol over stdin and stdout
-      --workspace <DIR>      The directory to serve [default: the current one]
+      --workspace <DIR>      Workspace root directory (or the directory a server serves)
       --machine-settings <PATH>
                              The file a server serves as this machine's settings
       --remote <AUTHORITY>   Open the files on a remote, as ssh-remote+host
@@ -231,6 +227,7 @@ where
             "--" => options_ended = true,
             "-h" | "--help" => return Ok(Outcome::Help),
             "-V" | "--version" => return Ok(Outcome::Version),
+            "-g" | "--goto" => cli.goto = true,
             "--print-config" => cli.print_config = true,
             "--clean" => cli.clean = true,
             "--server" => cli.server = true,
@@ -499,6 +496,7 @@ mod tests {
         let expected = Cli {
             machine_settings: None,
             files: vec![PathBuf::from("a.rs")],
+            goto: false,
             frontend: Frontend::Gui,
             print_config: false,
             clean: true,
@@ -604,13 +602,23 @@ mod tests {
     #[test]
     fn the_help_text_covers_every_option_the_parser_accepts() {
         for flag in [
+            "--goto",
             "--frontend",
             "--print-config",
             "--clean",
+            "--workspace",
             "--help",
             "--version",
         ] {
             assert!(HELP.contains(flag), "{flag} is undocumented");
         }
+    }
+
+    #[test]
+    fn goto_accepts_both_short_and_long_flags() {
+        let cli = run(&["-g", "src/main.rs:10:4"]);
+        assert!(cli.goto);
+        assert_eq!(cli.files, vec![PathBuf::from("src/main.rs:10:4")]);
+        assert!(run(&["--goto", "src/lib.rs:3"]).goto);
     }
 }

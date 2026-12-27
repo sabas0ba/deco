@@ -1,78 +1,49 @@
-# Syntax highlighting
+# シンタックスハイライト
 
-Colours come from the theme, through the same scope-matching rules that VS Code themes are written for, so a theme you already use has the same meaning in deco.
+配色は VS Code テーマと同じ TextMate scope マッチング規則に従って解決されるため、既存の VS Code カラー theme がそのまま適用されます。
 
-![The same theme colouring Rust, TypeScript, Python, TOML and JSON](img/highlighting.svg)
+![同一テーマで着色された Rust、TypeScript、Python、TOML、JSON](img/highlighting.svg)
 
-## How it works
+## 仕組み
 
-`deco-syntax` uses a lexer for each supported language to assign TextMate scope names to tokens. `deco-theme` resolves a style from each **TextMate scope stack**, and the renderer applies that style to the corresponding text.
+`deco-syntax` は対応言語ごとの内蔵 lexer でトークンに TextMate scope 名を付与し、`deco-theme` が各トークンの **scope スタック**（第 1 層が言語の `source.*`、第 2 層がトークン種別の scope）から描画スタイルを解決します。
 
-The scope stack has two levels: the language's `source.*` scope, then the token's scope. A theme's parent selectors (`meta.function entity.name`) therefore have a parent scope to match.
-
-| Scope emitted | What it is |
+| 出力される scope | 対象 |
 | --- | --- |
-| `keyword.control` | `if`, `fn`, `return` |
-| `entity.name.type` | `String`, `int`, a capitalised word where the language has that convention |
-| `entity.name.function` | An identifier immediately followed by `(` |
-| `constant.language` | `true`, `null`, `nil`, `None` |
-| `constant.numeric` | Numeric literals |
-| `string.quoted.double`, `string.quoted.single` | String literals |
-| `comment.line.double-slash`, `comment.block` | Comments |
+| `keyword.control` | `if`, `fn`, `return` などの予約語 |
+| `entity.name.type` | `String`, `int`, および命名慣習上型を表す大文字始まり識別子 |
+| `entity.name.function` | 直後に `(` が続く識別子 |
+| `constant.language` | `true`, `null`, `nil`, `None` などの組み込み定数 |
+| `constant.numeric` | 数値リテラル |
+| `string.quoted.double`, `string.quoted.single` | 文字列リテラル |
+| `comment.line.double-slash`, `comment.block` | 行コメント・ブロックコメント |
 
-Scopes are specific but **not language-suffixed**: `keyword.control`, not `keyword.control.rust`. A theme pattern matches a scope when it is a whole-segment prefix of it, so both `keyword` and `keyword.control` apply to the scopes above, and these are the patterns themes typically contain. A rule written specifically for `keyword.control.rust` does not match. This is the trade-off for using one static string per token kind instead of one per kind per language.
+トークン種別ごとに単一の静的文字列を共有するため、scope には言語サフィックス（`.rust` 等）を付与せず `keyword.control` の形式で出力します。TextMate テーマのセレクタはセグメント単位の前方一致で評価されるため、`keyword` や `keyword.control` を対象とする標準的なテーマ規則に適合します。
 
-## Languages
+## 対応言語
 
-Rust, TypeScript, JavaScript (and the `react` variants), Python, Go, C, C++, Java,
-JSON, JSONC, TOML, YAML, shell, Ruby, Lua, SQL, CSS, Makefile and Dockerfile.
+Rust、TypeScript、JavaScript（`typescriptreact` / `javascriptreact` を含む）、Python、Go、C、C++、C#、Java、Scala、Zig、Nix、JSON、JSONC、TOML、YAML、Shell (`shellscript`)、Ruby、Lua、SQL、CSS、Makefile（`Justfile` を含む）、Dockerfile の 23 言語に対応しています。
 
-Other languages render in the theme's plain foreground. Markdown, HTML and XML have no lexer: the current keyword-based language tables cannot represent their markup structure and embedded languages.
+Markdown、HTML、XML はマークアップ階層や埋め込み言語をキーワード表ベースの lexer で表現できないため、内蔵 lexer では平文色で描画します。新規言語の追加は `crates/deco-syntax/src/languages.rs` へのテーブル定義のみで完結します。
 
-Adding a language requires only a table in `crates/deco-syntax/src/languages.rs`.
+## 言語モードの手動選択
 
-## Choosing the language yourself
+<a id="choosing-the-language-yourself"></a>
 
-The language is determined from the file name: its extension, or the whole name for `Makefile`, `Dockerfile` and `Cargo.toml`. When that is wrong or the name gives no indication, `ctrl+k m` selects a language.
+ファイルオープン時は拡張子またはファイル名（`Makefile`、`Justfile`、`Dockerfile`、`Cargo.toml`、`flake.lock` など）から言語を自動判定します。拡張子がないファイルや別の言語として扱いたい場合は `ctrl+k m` (`workbench.action.editor.changeLanguageMode`) で言語を選択できます。
 
-![Telling a .txt file that it is TOML](img/language-mode.svg)
+![.txt ファイルの言語モードを TOML に切り替える動作](img/language-mode.svg)
 
-The right-hand column shows the **identifier**, not a second name for the language. The identifier is what `[toml]` in a `settings.json` refers to, what language servers are matched on, and what selects the lexer. The title is for finding the row; the identifier determines the behaviour.
+一覧の右列には言語識別子（`settings.json` の `[toml]` セクションや LSP サーバの `languages` 指定、コンテキストキー `editorLangId` に使われる ID）が表示されます。先頭の **Auto Detect** を選ぶとファイル名からの自動判定に戻ります。言語モードの変更はテキストのバイト列を変更しないため undo 対象にはなりません。
 
-Choosing a language updates everything that depends on it: the lexer, the settings (so a `[toml]` block's `editor.tabSize` starts to apply), and the `editorLangId` context key, so `when` clauses evaluate against the new language. The terminal frontend also re-attaches its language server, because a different language uses a different server.
+## Lexer と LSP Semantic Tokens の役割分担
 
-**Auto Detect** is the first row and restores automatic detection. Its right-hand column shows the language that detection would choose.
+<a id="why-not-tree-sitter"></a>
 
-The text is never changed. A document's bytes do not depend on its language, only how they are interpreted, so changing the language is not an edit and is not undoable.
+内蔵ハイライタは構文解析器ではなく字句解析器 (lexer) です。複数行コメント（Rust や Nix のネスト可能なブロックコメント、Nix の `'' ... ''` 複数行文字列、Python の三重引用符文字列など）の行間状態は保持しますが、宣言に基づく型と変数の区別、マクロと関数の区別、文字列内埋め込み言語のハイライトは行えません。これらの意味的な着色は LSP サーバが提供する **[Semantic Tokens](language-servers.md#semantic-tokens)** を lexer の着色結果の上に重ねることで補完します。
 
-| Key | Command |
-| --- | --- |
-| `ctrl+k m` | `workbench.action.editor.changeLanguageMode` |
+**Tree-sitter を採用していない理由。** Tree-sitter の各言語文法は生成された C コードを全ターゲット向けにコンパイルする必要があり、言語ごとの外部 crate 依存と C ツールチェーン要件が加わります。`deco` は依存グラフの最小化と高速ビルドを優先し、TUI 構成を 52 crate・C コンパイラ不要に保っています。
 
-The picker lists every identifier deco knows, including those without a lexer (`markdown`, `html`, `xml`, `plaintext`). They still select settings and a language server, which are the main uses of a language identifier.
+## パフォーマンス
 
-## It is a lexer, not a parser
-
-The lexer recognises tokens but does not resolve declarations or types.
-
-VS Code's own highlighting uses a set of regular-expression grammars, which is also a lexer. For colouring, a lexer covers most needs: keywords, strings, comments, numbers and calls are all lexical properties. Multi-line constructs also work: block comments and triple-quoted strings carry state from one line to the next, and Rust's nested `/* /* */ */` comments nest correctly.
-
-What a lexer cannot do:
-
-- **Tell a type from a variable by how it was declared.** `Foo` is coloured as a type because it is capitalised, in languages where that convention applies. In Python, where `MAX_SIZE` is a constant rather than a type, deco does not apply this heuristic.
-- **Highlight a language inside another** — SQL in a string, CSS in HTML.
-- **Distinguish a shadowed name, a macro from a function, a field from a method.**
-
-A language server's **semantic tokens** provide the information a lexer lacks. When a server provides them, they are drawn, and the lexer continues to colour everything else; see [Semantic tokens](language-servers.md#semantic-tokens).
-
-## Why not tree-sitter
-
-Tree-sitter was the obvious candidate and was rejected because of its build cost. A tree-sitter grammar is a generated C parser compiled for every target. It adds a dependency per language and requires a C toolchain in the build, for output that a lexer already produces. A low dependency count is a stated goal of deco, and the terminal build's 44 crates contribute to its fast startup.
-
-If the lexer's limitations become more important than that cost, the solution is a real parser that replaces this crate.
-
-## Performance
-
-The lexer state at the start of each line is cached. The spans are recomputed for the visible lines, which is cheap and cannot become stale. An edit invalidates the cache from the edited line onwards; earlier lines are unaffected, because a change on line 900 cannot change the state at the end of line 3.
-
-Jumping to the end of a large file lexes the whole file once. This is unavoidable with multi-line constructs, because the state at line 9000 depends on all preceding lines.
+各行先頭時点の lexer 状態をキャッシュし、画面に表示される行のみトークンスパンを計算します。編集時は変更された行以降のキャッシュのみを無効化するため、通常の編集・描画コストはファイルサイズに依存せずウィンドウ行数に比例します。

@@ -24,7 +24,8 @@ mod snippet;
 pub mod terminal;
 pub mod workspace;
 
-pub use commands::{Clipboard, Context, MemoryClipboard, Outcome};
+pub use commands::{Clipboard, ConfigFileKind, Context, MemoryClipboard, Outcome};
+pub use deco_core::{Position, SelectionSet};
 pub use deco_scm::Operation as GitOperation;
 pub use document::{Document, View};
 pub use explorer::{Explorer, Row as ExplorerRow};

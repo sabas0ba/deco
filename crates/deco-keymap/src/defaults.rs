@@ -85,6 +85,7 @@ pub const DEFAULT_KEYBINDINGS_JSONC: &str = r#"[
     { "key": "ctrl+shift+a", "mac": "cmd+shift+a", "command": "editor.action.blockComment",     "when": "editorTextFocus && !editorReadonly" },
     { "key": "ctrl+k ctrl+c", "mac": "cmd+k cmd+c", "command": "editor.action.addCommentLine",    "when": "editorTextFocus && !editorReadonly" },
     { "key": "ctrl+k ctrl+u", "mac": "cmd+k cmd+u", "command": "editor.action.removeCommentLine", "when": "editorTextFocus && !editorReadonly" },
+    { "key": "ctrl+k ctrl+x", "mac": "cmd+k cmd+x", "command": "editor.action.trimTrailingWhitespace", "when": "editorTextFocus && !editorReadonly" },
     { "key": "ctrl+shift+i", "mac": "cmd+shift+i", "command": "editor.action.formatDocument",  "when": "editorHasDocumentFormattingProvider && editorTextFocus && !editorReadonly" },
     { "key": "ctrl+k ctrl+f", "mac": "cmd+k cmd+f", "command": "editor.action.formatSelection", "when": "editorHasDocumentFormattingProvider && editorHasSelection && editorTextFocus && !editorReadonly" },
 
@@ -254,6 +255,7 @@ pub const DEFAULT_KEYBINDINGS_JSONC: &str = r#"[
     { "key": "ctrl+=",       "mac": "cmd+=",       "command": "workbench.action.zoomIn" },
     { "key": "ctrl+-",       "mac": "cmd+-",       "command": "workbench.action.zoomOut" },
     { "key": "ctrl+numpad0", "mac": "cmd+numpad0", "command": "workbench.action.zoomReset" },
+    { "key": "ctrl+0",       "mac": "cmd+0",       "command": "workbench.action.zoomReset" },
 
     // ---- Preferences ----------------------------------------------------
     { "key": "ctrl+,",        "mac": "cmd+,",        "command": "workbench.action.openSettings" },

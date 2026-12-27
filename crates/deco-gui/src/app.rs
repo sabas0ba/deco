@@ -460,10 +460,8 @@ impl ApplicationHandler for App<'_> {
             // With a button held, the last position is kept: the release, or
             // a drag the platform still reports, belongs to that press and is
             // reported at the grid's nearest edge.
-            WindowEvent::CursorLeft { .. } => {
-                if self.held.is_none() {
-                    self.pointer = None;
-                }
+            WindowEvent::CursorLeft { .. } if self.held.is_none() => {
+                self.pointer = None;
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 let button = match button {
@@ -595,8 +593,12 @@ impl App<'_> {
         let (Some(gpu), Some(driver)) = (self.gpu.as_mut(), self.driver.as_mut()) else {
             return;
         };
-        let frame = driver.frame(self.session);
         let metrics = gpu.metrics(self.session);
+        let size = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
+        if size != driver.cell_size() {
+            driver.resize(self.session, size.0, size.1);
+        }
+        let frame = driver.frame(self.session);
         let background = self
             .session
             .theme
@@ -613,7 +615,6 @@ impl App<'_> {
             return;
         }
         if let Some(report) = self.report.as_mut() {
-            let size = metrics.cells(gpu.config.width as f32, gpu.config.height as f32);
             report.frame_drawn(metrics, size);
         }
     }
@@ -622,12 +623,13 @@ impl App<'_> {
 /// Runs the GPU frontend: a window that shows the editor the terminal
 /// frontend shows, driven by the same [`Driver`].
 ///
-/// `started_with` and `remote` are what [`deco_tui::run_with`] takes: the
-/// file deco was started with, and the connection when every file is on
-/// another machine.
+/// `started_with`, `workspace` and `remote` are what [`deco_tui::run_with`]
+/// takes: the file deco was started with, an explicit `--workspace` root, and
+/// the connection when every file is on another machine.
 pub fn run(
     session: &mut Session,
     started_with: Option<PathBuf>,
+    workspace: Option<PathBuf>,
     remote: Option<RemoteSession>,
 ) -> Result<()> {
     let event_loop = EventLoop::new().context("could not start the window event loop")?;
@@ -637,6 +639,7 @@ pub fn run(
         session,
         options: Some(Options {
             started_with,
+            workspace,
             remote,
             ..Options::default()
         }),

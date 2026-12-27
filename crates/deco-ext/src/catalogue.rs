@@ -67,6 +67,9 @@ pub struct Installed {
     pub activation: Vec<ActivationEvent>,
     /// The commands it contributes.
     pub commands: Vec<Contributed>,
+    /// Whether this extension provides AI or chat features governed by
+    /// `chat.disableAIFeatures`.
+    pub ai: bool,
 }
 
 impl Installed {
@@ -138,6 +141,7 @@ impl Catalogue {
             }
 
             catalogue.extensions.push(Installed {
+                ai: manifest.is_ai(),
                 label: manifest.label().to_owned(),
                 version: manifest.version.clone(),
                 id,
