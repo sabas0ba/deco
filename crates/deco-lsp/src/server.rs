@@ -342,6 +342,9 @@ pub fn built_in() -> ServerRegistry {
             "pyright-langserver",
             &["--stdio"][..],
         ),
+        ("clangd", &["c", "cpp"][..], "clangd", &[][..]),
+        ("nil", &["nix"][..], "nil", &[][..]),
+        ("zls", &["zig"][..], "zls", &[][..]),
     ] {
         registry
             .insert(ServerConfig {
