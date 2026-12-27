@@ -131,6 +131,8 @@ pub enum Operation {
         /// with git 2.43.
         original: Option<PathBuf>,
     },
+    /// Remove all staged entries from the index, leaving the working tree unchanged.
+    UnstageAll,
     /// Commit the staged changes with this message.
     Commit(String),
     /// Switch to an existing local branch without discarding local work.
@@ -152,6 +154,18 @@ pub enum Operation {
         /// file is to be deleted rather than restored.
         untracked: bool,
     },
+    /// Discard every confirmed unstaged change and untracked file.
+    ///
+    /// Carries the exact set of tracked unstaged paths and untracked paths shown
+    /// when the user confirmed the operation. [`crate::Git::apply`] verifies that
+    /// the working tree still matches those sets before modifying or deleting any
+    /// file, keeping staged changes and ignored files untouched.
+    DiscardAll {
+        /// Tracked repository-relative paths with unstaged changes to restore from the index.
+        tracked: Vec<PathBuf>,
+        /// Untracked repository-relative paths to remove.
+        untracked: Vec<PathBuf>,
+    },
 }
 
 impl Operation {
@@ -161,6 +175,7 @@ impl Operation {
             Self::Stage(path) => format!("staged {}", name_of(path)),
             Self::StageAll => "staged everything".to_owned(),
             Self::Unstage { path, .. } => format!("unstaged {}", name_of(path)),
+            Self::UnstageAll => "unstaged everything".to_owned(),
             Self::Commit(_) => "committed".to_owned(),
             Self::Checkout(branch) => format!("switched to {branch}"),
             Self::Discard {
@@ -171,6 +186,13 @@ impl Operation {
                 path,
                 untracked: true,
             } => format!("deleted the untracked {}", name_of(path)),
+            Self::DiscardAll { tracked, untracked } => {
+                let total = tracked.len() + untracked.len();
+                format!(
+                    "discarded changes across {total} file{}",
+                    if total == 1 { "" } else { "s" }
+                )
+            }
         }
     }
 
@@ -180,9 +202,11 @@ impl Operation {
             Self::Stage(path) => format!("stage {}", name_of(path)),
             Self::StageAll => "stage everything".to_owned(),
             Self::Unstage { path, .. } => format!("unstage {}", name_of(path)),
+            Self::UnstageAll => "unstage everything".to_owned(),
             Self::Commit(_) => "commit".to_owned(),
             Self::Checkout(branch) => format!("switch to {branch}"),
             Self::Discard { path, .. } => format!("discard the changes to {}", name_of(path)),
+            Self::DiscardAll { .. } => "discard all changes".to_owned(),
         }
     }
 }

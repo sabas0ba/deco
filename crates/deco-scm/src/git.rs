@@ -446,6 +446,25 @@ impl Git {
                 args.extend(names.iter().map(String::as_str));
                 self.run(directory, &args)?;
             }
+            Operation::UnstageAll => {
+                if self.has_commit(directory) {
+                    self.run(directory, &["reset", "--quiet", "HEAD"])?;
+                } else {
+                    let root = self.root(directory)?;
+                    self.run(
+                        &root,
+                        &[
+                            "rm",
+                            "-r",
+                            "--cached",
+                            "--quiet",
+                            "--ignore-unmatch",
+                            "--",
+                            ".",
+                        ],
+                    )?;
+                }
+            }
             // No `-a`: a plain commit records exactly the index, which is what
             // the view shows. (`--only` restricts the commit to the given paths
             // and fails when none are given, so it is not used.)
@@ -516,6 +535,71 @@ impl Git {
                             message,
                         });
                     }
+                }
+            }
+            Operation::DiscardAll { tracked, untracked } => {
+                if tracked.is_empty() && untracked.is_empty() {
+                    return Err(ScmError::Refused {
+                        code: None,
+                        message: "there are no unstaged or untracked changes to discard".to_owned(),
+                    });
+                }
+                let mut wanted_tracked: Vec<String> = Vec::with_capacity(tracked.len());
+                for item in tracked {
+                    wanted_tracked.push(path(item)?);
+                }
+                let mut wanted_untracked: Vec<String> = Vec::with_capacity(untracked.len());
+                for item in untracked {
+                    wanted_untracked.push(path(item)?);
+                }
+                wanted_tracked.sort();
+                wanted_tracked.dedup();
+                wanted_untracked.sort();
+                wanted_untracked.dedup();
+
+                // Re-verify the current repository status at the repository root so
+                // pathspecs resolve consistently and changes made after confirmation
+                // cannot be silently lost.
+                let root = self.root(directory)?;
+                let current = self.status(&root)?;
+                let mut live_tracked: Vec<String> = Vec::new();
+                let mut live_untracked: Vec<String> = Vec::new();
+                for entry in current.entries {
+                    let entry_name = plain_path(&entry.path)?;
+                    match entry.state {
+                        State::Conflicted => {
+                            return Err(ScmError::Refused {
+                                code: None,
+                                message: format!(
+                                    "{entry_name} has a merge conflict; resolve conflicts before discarding all changes"
+                                ),
+                            });
+                        }
+                        State::Untracked => live_untracked.push(entry_name),
+                        State::Tracked { worktree, .. } if !worktree.is_none() => {
+                            live_tracked.push(entry_name);
+                        }
+                        State::Tracked { .. } => {}
+                    }
+                }
+                live_tracked.sort();
+                live_untracked.sort();
+                if live_tracked != wanted_tracked || live_untracked != wanted_untracked {
+                    return Err(ScmError::Refused {
+                        code: None,
+                        message: "working-tree changes changed since confirmation, so nothing was discarded".to_owned(),
+                    });
+                }
+
+                if !wanted_tracked.is_empty() {
+                    let mut args = vec!["--literal-pathspecs", "checkout", "--quiet", "--"];
+                    args.extend(wanted_tracked.iter().map(String::as_str));
+                    self.run(&root, &args)?;
+                }
+                if !wanted_untracked.is_empty() {
+                    let mut args = vec!["--literal-pathspecs", "clean", "--force", "--quiet", "--"];
+                    args.extend(wanted_untracked.iter().map(String::as_str));
+                    self.run(&root, &args)?;
                 }
             }
         }
@@ -1129,6 +1213,69 @@ mod tests {
         );
         assert!(matches!(clean, Err(ScmError::Refused { .. })), "{clean:?}");
         assert!(still_there);
+    }
+
+    #[test]
+    fn unstage_all_and_discard_all_preserve_staged_changes_and_refuse_stale_snapshots() {
+        let Some(git) = git_or_skip() else { return };
+        let dir = scratch_repo(&git, "bulk-ops");
+        std::fs::write(dir.join("a.rs"), "committed\n").expect("a file");
+        std::fs::write(dir.join("b.rs"), "committed-b\n").expect("a file");
+        commit(&git, &dir);
+
+        // Stage a.rs and b.rs, then unstage all.
+        std::fs::write(dir.join("a.rs"), "staged-a\n").expect("edit a");
+        std::fs::write(dir.join("b.rs"), "staged-b\n").expect("edit b");
+        git.apply(&dir, &Operation::StageAll).expect("stage all");
+        assert_eq!(git.status(&dir).expect("status").staged(), 2);
+
+        git.apply(&dir, &Operation::UnstageAll)
+            .expect("unstage all");
+        assert_eq!(git.status(&dir).expect("status").staged(), 0);
+        assert_eq!(git.status(&dir).expect("status").unstaged(), 2);
+
+        // Stage a.rs, then modify a.rs further, leave b.rs unstaged, add untracked c.rs.
+        git.apply(&dir, &Operation::Stage(PathBuf::from("a.rs")))
+            .expect("stage a");
+        std::fs::write(dir.join("a.rs"), "unstaged-a\n").expect("edit a again");
+        std::fs::write(dir.join("c.rs"), "untracked-c\n").expect("add c");
+
+        // Stale snapshot (missing b.rs) is refused without touching anything.
+        let stale = git.apply(
+            &dir,
+            &Operation::DiscardAll {
+                tracked: vec![PathBuf::from("a.rs")],
+                untracked: vec![PathBuf::from("c.rs")],
+            },
+        );
+        assert!(matches!(stale, Err(ScmError::Refused { .. })), "{stale:?}");
+        assert!(dir.join("c.rs").exists());
+
+        // Exact snapshot restores tracked files to index and removes confirmed untracked file.
+        git.apply(
+            &dir,
+            &Operation::DiscardAll {
+                tracked: vec![PathBuf::from("a.rs"), PathBuf::from("b.rs")],
+                untracked: vec![PathBuf::from("c.rs")],
+            },
+        )
+        .expect("discard all");
+
+        let restored_a = std::fs::read_to_string(dir.join("a.rs")).expect("a.rs");
+        let restored_b = std::fs::read_to_string(dir.join("b.rs")).expect("b.rs");
+        let c_exists = dir.join("c.rs").exists();
+        let status = git.status(&dir).expect("status");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(
+            restored_a, "staged-a\n",
+            "staged version of a.rs is preserved"
+        );
+        assert_eq!(restored_b, "committed-b\n");
+        assert!(!c_exists);
+        assert_eq!(status.staged(), 1);
+        assert_eq!(status.unstaged(), 0);
+        assert_eq!(status.untracked(), 0);
     }
 
     #[test]

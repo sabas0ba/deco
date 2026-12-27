@@ -354,7 +354,15 @@ impl Server {
                 }
                 paths
             }
-            Operation::StageAll | Operation::Commit(_) | Operation::Checkout(_) => Vec::new(),
+            Operation::DiscardAll { tracked, untracked } => tracked
+                .iter()
+                .chain(untracked.iter())
+                .map(PathBuf::as_path)
+                .collect(),
+            Operation::StageAll
+            | Operation::UnstageAll
+            | Operation::Commit(_)
+            | Operation::Checkout(_) => Vec::new(),
         };
         for relative in paths {
             let candidate = repository.join(relative);
