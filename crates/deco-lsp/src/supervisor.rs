@@ -123,6 +123,20 @@ pub enum Update {
         /// successful answer and is reported as one.
         edit: Result<crate::WorkspaceEdit, crate::WorkspaceEditError>,
     },
+    /// An answer to [`Supervisor::prepare_rename`].
+    PrepareRename {
+        /// The request this answers.
+        id: RequestId,
+        /// The validated span/placeholder, or `None` when the server declined.
+        prepared: Option<crate::requests::PrepareRename>,
+    },
+    /// An answer to [`Supervisor::document_highlight`].
+    DocumentHighlights {
+        /// The request this answers.
+        id: RequestId,
+        /// The occurrence ranges in the open document.
+        ranges: Vec<deco_core::position::Range>,
+    },
     /// A command run by [`Supervisor::execute_command`] has finished.
     CommandDone {
         /// The request this answers.
@@ -707,6 +721,35 @@ impl Supervisor {
             .map(Some)
     }
 
+    /// Validates that `position` can be renamed and asks for its span or placeholder.
+    pub fn prepare_rename(
+        &mut self,
+        path: &Path,
+        position: deco_core::position::Position,
+    ) -> Result<Option<RequestId>, SupervisorError> {
+        if !self
+            .client
+            .capabilities()
+            .rename
+            .is_some_and(|options| options.prepare_provider)
+        {
+            return Ok(None);
+        }
+        self.positional("textDocument/prepareRename", path, position)
+    }
+
+    /// Asks for same-document occurrences of the symbol at `position`.
+    pub fn document_highlight(
+        &mut self,
+        path: &Path,
+        position: deco_core::position::Position,
+    ) -> Result<Option<RequestId>, SupervisorError> {
+        if !self.client.capabilities().document_highlight {
+            return Ok(None);
+        }
+        self.positional("textDocument/documentHighlight", path, position)
+    }
+
     /// Asks for all changes needed to rename the symbol at `position`.
     ///
     /// The answer is a `WorkspaceEdit` covering the whole project, not only
@@ -1132,6 +1175,14 @@ impl Supervisor {
                     "textDocument/rename" => Some(Update::Renamed {
                         id,
                         edit: crate::WorkspaceEdit::from_json(&result),
+                    }),
+                    "textDocument/prepareRename" => Some(Update::PrepareRename {
+                        id,
+                        prepared: crate::requests::PrepareRename::from_json(&result),
+                    }),
+                    "textDocument/documentHighlight" => Some(Update::DocumentHighlights {
+                        id,
+                        ranges: crate::requests::document_highlights_from_json(&result),
                     }),
                     "textDocument/documentSymbol" => Some(Update::Symbols {
                         id,

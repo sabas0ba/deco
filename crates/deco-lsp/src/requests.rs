@@ -1273,6 +1273,58 @@ fn symbol_kind_name(kind: u64) -> Option<&'static str> {
     })
 }
 
+/// What a server answered to `textDocument/prepareRename`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrepareRename {
+    /// A renameable span, optionally accompanied by a server-provided placeholder name.
+    Range {
+        /// Span of the identifier being renamed.
+        range: Range,
+        /// Initial text for the rename box, if the server supplied one.
+        placeholder: Option<String>,
+    },
+    /// `{ "defaultBehavior": true }`: fall back to the client's identifier-at-cursor rule.
+    DefaultBehavior,
+}
+
+impl PrepareRename {
+    /// Reads all three `PrepareRenameResult` protocol shapes; `None` means the server
+    /// declined renaming at this position (`null` or unrecognised payload).
+    pub fn from_json(value: &serde_json::Value) -> Option<Self> {
+        if value.is_null() {
+            return None;
+        }
+        if value.get("defaultBehavior").and_then(|v| v.as_bool()) == Some(true) {
+            return Some(Self::DefaultBehavior);
+        }
+        if let Some(range) = value.get("range").and_then(read_range) {
+            let placeholder = value
+                .get("placeholder")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.is_empty())
+                .map(str::to_owned);
+            return Some(Self::Range { range, placeholder });
+        }
+        read_range(value).map(|range| Self::Range {
+            range,
+            placeholder: None,
+        })
+    }
+}
+
+/// Reads a `textDocument/documentHighlight` result (`DocumentHighlight[] | null`) into
+/// non-empty ranges to highlight in the active document.
+pub fn document_highlights_from_json(value: &serde_json::Value) -> Vec<Range> {
+    let Some(items) = value.as_array() else {
+        return Vec::new();
+    };
+    items
+        .iter()
+        .filter_map(|item| item.get("range").and_then(read_range))
+        .filter(|range| !range.is_empty())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2477,5 +2529,52 @@ mod tests {
             "start": { "line": start_line, "character": start_character },
             "end": { "line": end_line, "character": end_character },
         })
+    }
+
+    #[test]
+    fn prepare_rename_reads_all_three_result_shapes_and_null() {
+        assert_eq!(PrepareRename::from_json(&json!(null)), None);
+        assert_eq!(
+            PrepareRename::from_json(&range(1, 4, 1, 9)),
+            Some(PrepareRename::Range {
+                range: Range::new(Position::new(1, 4), Position::new(1, 9)),
+                placeholder: None,
+            })
+        );
+        assert_eq!(
+            PrepareRename::from_json(&json!({
+                "range": range(1, 4, 1, 10),
+                "placeholder": "greet",
+            })),
+            Some(PrepareRename::Range {
+                range: Range::new(Position::new(1, 4), Position::new(1, 10)),
+                placeholder: Some("greet".to_owned()),
+            })
+        );
+        assert_eq!(
+            PrepareRename::from_json(&json!({"defaultBehavior": true})),
+            Some(PrepareRename::DefaultBehavior)
+        );
+        assert_eq!(
+            PrepareRename::from_json(&json!({"defaultBehavior": false})),
+            None
+        );
+    }
+
+    #[test]
+    fn document_highlights_keep_non_empty_ranges() {
+        assert!(document_highlights_from_json(&json!(null)).is_empty());
+        let ranges = document_highlights_from_json(&json!([
+            { "range": range(1, 4, 1, 9), "kind": 2 },
+            { "range": range(2, 0, 2, 0) },
+            { "range": range(4, 3, 4, 8), "kind": 3 },
+        ]));
+        assert_eq!(
+            ranges,
+            vec![
+                Range::new(Position::new(1, 4), Position::new(1, 9)),
+                Range::new(Position::new(4, 3), Position::new(4, 8)),
+            ]
+        );
     }
 }
