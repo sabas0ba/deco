@@ -90,6 +90,8 @@ pub enum PanelView {
     Terminal,
     /// Every diagnostic in the workspace; see [`crate::markers`].
     Problems,
+    /// Categorised runtime logs (`[config]`, `[lsp]`, `[git]`, `[ext]`, `[task]`).
+    Output,
 }
 
 /// A press of the primary mouse button, as the mouse methods of [`Session`]
@@ -102,6 +104,8 @@ pub struct Click {
     pub count: u8,
     /// Shift was held: the selection is extended to the press.
     pub extend: bool,
+    /// Alt was held: adds a secondary cursor (or removes an existing one at the click).
+    pub alt: bool,
 }
 
 impl Click {
@@ -109,6 +113,7 @@ impl Click {
     pub const SINGLE: Self = Self {
         count: 1,
         extend: false,
+        alt: false,
     };
 }
 
@@ -238,6 +243,9 @@ pub struct TabLabel {
     /// Code does; see [`Document::preview`].
     pub preview: bool,
 }
+
+/// Maximum lines retained in the Output panel buffer.
+const MAX_OUTPUT_LINES: usize = 2000;
 
 /// How many paths the recency list keeps.
 ///
@@ -534,6 +542,12 @@ pub struct Session {
     /// the server does not provide them, or when the response has not arrived. In
     /// all three cases the lexer's colouring is used.
     pub semantic_tokens: Vec<deco_lsp::requests::SemanticSpan>,
+    /// Occurrence ranges in the open document for the symbol under the cursor,
+    /// populated by `textDocument/documentHighlight`.
+    pub document_highlights: Vec<deco_core::position::Range>,
+    /// The initial identifier text when the rename box opened, so submitting it
+    /// unchanged skips an unnecessary server request.
+    rename_original: Option<String>,
     /// Diagnostics for the open document, newest publication wins.
     ///
     /// Owned by the session rather than by the LSP client, so frontends read
@@ -576,6 +590,10 @@ pub struct Session {
     utf8_only: bool,
     /// Which view the panel shows.
     panel_view: PanelView,
+    /// Categorised log lines displayed by [`PanelView::Output`].
+    output_lines: Vec<String>,
+    /// Lines scrolled back from the newest line in [`PanelView::Output`].
+    output_back: usize,
     /// The file the tree asked to open as a preview, until the frontend opens
     /// it with [`Session::open`].
     preview_pending: Option<PathBuf>,
@@ -814,6 +832,10 @@ impl Session {
 
         let editor_settings = EditorSettings::resolve(&settings, None);
         let document = Document::untitled(editor_settings);
+        let output_lines: Vec<String> = problems
+            .iter()
+            .map(|problem| format!("[config] {problem}"))
+            .collect();
 
         let mut session = Self {
             settings,
@@ -841,6 +863,8 @@ impl Session {
             frontend_wraps: true,
             diagnostics: Vec::new(),
             semantic_tokens: Vec::new(),
+            document_highlights: Vec::new(),
+            rename_original: None,
             left: Vec::new(),
             right: Vec::new(),
             recent: Vec::new(),
@@ -854,6 +878,8 @@ impl Session {
             next_terminal_id: 1,
             utf8_only: false,
             panel_view: PanelView::default(),
+            output_lines,
+            output_back: 0,
             preview_pending: None,
             markers: crate::markers::Markers::default(),
             focus: Focus::Editor,
@@ -988,6 +1014,7 @@ impl Session {
         self.diagnostics.clear();
         // The token list also describes the other file's text.
         self.semantic_tokens.clear();
+        self.document_highlights.clear();
         // The match list is stale for the same reason: this is a *different*
         // document. The query is kept so the next file can be searched for the
         // same text.
@@ -1209,6 +1236,7 @@ impl Session {
         self.view = chosen.view;
         self.diagnostics = chosen.diagnostics;
         self.semantic_tokens = chosen.semantic;
+        self.document_highlights.clear();
         // Restored rather than closed, because it describes *this* tab's text.
         // Switching away and back shows the bar as it was left, including
         // matches, as in VS Code.
@@ -1436,6 +1464,7 @@ impl Session {
         self.view.height = sizes.1;
         self.diagnostics = replacement.diagnostics;
         self.semantic_tokens = replacement.semantic;
+        self.document_highlights.clear();
         self.find = replacement.find;
         self.relayout();
         self.refresh_context();
@@ -1455,6 +1484,7 @@ impl Session {
             semantic: std::mem::take(&mut self.semantic_tokens),
             find: std::mem::replace(&mut self.find, Find::new()),
         };
+        self.document_highlights.clear();
         self.left.push(previous);
         self.view.width = sizes.0;
         self.view.height = sizes.1;
@@ -1538,8 +1568,21 @@ impl Session {
     /// depends on it.
     pub fn set_workspace_settings(&mut self, source: &str) {
         if let Err(error) = self.settings.load_layer(Scope::Workspace, source) {
-            self.problems.push(format!("workspace settings: {error}"));
+            let msg = format!("workspace settings: {error}");
+            self.append_output("config", &msg);
+            self.problems.push(msg);
             return;
+        }
+        self.resolve_document_settings();
+    }
+
+    /// Removes the current workspace settings layer and re-resolves open documents.
+    pub fn clear_workspace_settings(&mut self) {
+        self.settings.clear_layer(Scope::Workspace);
+        for tab in self.left.iter_mut().chain(self.right.iter_mut()) {
+            tab.document.settings =
+                EditorSettings::resolve(&self.settings, tab.document.language());
+            tab.document.apply_overrides();
         }
         self.resolve_document_settings();
     }
@@ -1639,6 +1682,10 @@ impl Session {
         self.context.set(
             "problemFocus",
             self.focus == Focus::Panel && self.panel_view == PanelView::Problems,
+        );
+        self.context.set(
+            "outputFocus",
+            self.focus == Focus::Panel && self.panel_view == PanelView::Output,
         );
         self.context.set("terminalFocus", terminal_focus);
         // VS Code's key for a terminal with text selected, on which its copy
@@ -1786,10 +1833,60 @@ impl Session {
 
         // The prompt first. It is drawn over the find bar, so it has the keyboard
         // when both are open.
-        if let Some(prompt) = &mut self.prompt {
+        let mut consumed_by_prompt = false;
+        let quick_open_transition = if let Some(prompt) = &mut self.prompt {
             if prompt.consume(command, args, self.clipboard.as_mut()) {
-                return Outcome::Handled;
+                consumed_by_prompt = true;
+                if prompt.kind() == PromptKind::Files {
+                    if let Some(rest) = prompt.text().strip_prefix('>') {
+                        Some(('>', rest.trim_start().to_owned()))
+                    } else {
+                        prompt
+                            .text()
+                            .strip_prefix('@')
+                            .map(|rest| ('@', rest.trim_start().to_owned()))
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
             }
+        } else {
+            None
+        };
+        if let Some((prefix, query)) = quick_open_transition {
+            return match prefix {
+                '>' => {
+                    let mut next = Prompt::list(PromptKind::Commands, self.palette());
+                    if !query.is_empty() {
+                        next.set_query(query);
+                    }
+                    self.prompt = Some(next);
+                    self.refresh_context();
+                    Outcome::Handled
+                }
+                '@' => {
+                    let mut next = Prompt::list(PromptKind::Symbols, Vec::new());
+                    if !query.is_empty() {
+                        next.set_query(query);
+                    }
+                    self.prompt = Some(next);
+                    self.refresh_context();
+                    if self.context.get("editorHasDocumentSymbolProvider")
+                        == Some(&serde_json::Value::Bool(true))
+                        && self.frontend_owns("workbench.action.gotoSymbol")
+                    {
+                        Outcome::Frontend("workbench.action.gotoSymbol".to_owned())
+                    } else {
+                        Outcome::Message("no document symbol provider for this file".to_owned())
+                    }
+                }
+                _ => Outcome::Handled,
+            };
+        }
+        if consumed_by_prompt {
+            return Outcome::Handled;
         }
         if self.find.visible() && self.find.consume(command, args, self.clipboard.as_mut()) {
             return self.find_query_changed();
@@ -1915,6 +2012,18 @@ impl Session {
             "workbench.action.focusSideBar" => self.focus_region(Focus::SideBar),
             "workbench.action.focusPanel" => self.focus_region(Focus::Panel),
             "workbench.actions.view.problems" => self.toggle_problems(),
+            "workbench.action.output.toggleOutput" => self.toggle_output(),
+            "workbench.output.action.clearOutput" => self.clear_output(),
+            "cursorPageUp"
+                if self.focus == Focus::Panel && self.panel_view == PanelView::Output =>
+            {
+                self.scroll_output(-10)
+            }
+            "cursorPageDown"
+                if self.focus == Focus::Panel && self.panel_view == PanelView::Output =>
+            {
+                self.scroll_output(10)
+            }
             "workbench.action.keepEditor" => self.keep_editor(),
             "filesExplorer.openFilePreserveFocus" => self.open_from_tree(false),
             // VS Code's way back to the text from anywhere in the chrome.
@@ -2054,6 +2163,7 @@ impl Session {
             "workbench.action.files.revert" => self.revert(false),
             "workbench.action.revertAndCloseActiveEditor" => self.revert(true),
             "workbench.action.files.openFile" => self.offer_open_path(),
+            "workbench.action.files.openFolder" => self.offer_open_folder(),
             "editor.action.replaceOne" => self.replace_one(now_ms),
             "editor.action.replaceAll" => self.replace_all(now_ms),
             // Commands that need something the core does not have. They are
@@ -2069,6 +2179,9 @@ impl Session {
             | "editor.action.triggerSuggest"
             | "editor.action.formatDocument"
             | "editor.action.formatSelection"
+            | "workbench.action.tasks.build"
+            | "workbench.action.tasks.test"
+            | "workbench.action.tasks.runTask"
             | "acceptSelectedSuggestion"
             | "selectNextSuggestion"
             | "selectPrevSuggestion"
@@ -2436,6 +2549,36 @@ impl Session {
         Outcome::Handled
     }
 
+    /// Opens the `Open Folder` prompt, seeded with the current workspace root or
+    /// the active file's parent directory.
+    fn offer_open_folder(&mut self) -> Outcome {
+        let seed = self
+            .explorer
+            .as_ref()
+            .map(|explorer| explorer.root().to_string_lossy().into_owned())
+            .or_else(|| {
+                self.document
+                    .path
+                    .as_deref()
+                    .and_then(Path::parent)
+                    .map(|parent| parent.to_string_lossy().into_owned())
+            })
+            .unwrap_or_default();
+        self.prompt = Some(Prompt::seeded(PromptKind::OpenFolder, seed));
+        self.refresh_context();
+        Outcome::Handled
+    }
+
+    /// Opens the task picker over `tasks`.
+    pub fn offer_tasks(&mut self, tasks: Vec<crate::commands::PaletteEntry>) {
+        if tasks.is_empty() {
+            self.status = Some("no tasks configured in tasks.json".to_owned());
+            return;
+        }
+        self.prompt = Some(Prompt::list(PromptKind::Tasks, tasks));
+        self.refresh_context();
+    }
+
     /// Adopts `path` as this document's, after the frontend has written it there.
     ///
     /// Everything derived from the path is recomputed: the language, and with it
@@ -2527,11 +2670,24 @@ impl Session {
     /// open-file-at-position path as a search result. The cursor lands in the
     /// correct tab even if the user switched tabs before the server responded.
     pub fn offer_symbols(&mut self, symbols: Vec<crate::commands::PaletteEntry>) {
+        let existing_query = self
+            .prompt
+            .as_ref()
+            .filter(|prompt| prompt.kind() == PromptKind::Symbols)
+            .map(|prompt| prompt.text().to_owned());
         if symbols.is_empty() {
+            if existing_query.is_some() {
+                self.prompt = None;
+                self.refresh_context();
+            }
             self.status = Some("this server found no symbols in this file".to_owned());
             return;
         }
-        self.prompt = Some(Prompt::list(PromptKind::Symbols, symbols));
+        let mut prompt = Prompt::list(PromptKind::Symbols, symbols);
+        if let Some(query) = existing_query.filter(|query| !query.is_empty()) {
+            prompt.set_query(query);
+        }
+        self.prompt = Some(prompt);
         self.refresh_context();
     }
 
@@ -2757,6 +2913,7 @@ impl Session {
                 }
             }
             PromptKind::Rename => {
+                let original = self.rename_original.take();
                 let typed = prompt.text().trim();
                 if typed.is_empty() {
                     return Outcome::Message("no new name given".to_owned());
@@ -2766,10 +2923,13 @@ impl Session {
                 // would return an empty diff, or, from a server that does not
                 // check, an edit per occurrence that marks every file using the
                 // name as dirty without changing anything.
-                if self
-                    .seed_from_document()
-                    .is_some_and(|(name, _)| name == typed)
-                {
+                let unchanged = match original {
+                    Some(name) => name == typed,
+                    None => self
+                        .seed_from_document()
+                        .is_some_and(|(name, _)| name == typed),
+                };
+                if unchanged {
                     return Outcome::Message(format!("`{typed}` is already its name"));
                 }
                 Outcome::Rename {
@@ -2793,6 +2953,17 @@ impl Session {
                     at: None,
                 }
             }
+            PromptKind::OpenFolder => {
+                let typed = prompt.text().trim();
+                if typed.is_empty() {
+                    return Outcome::Message("no folder path given".to_owned());
+                }
+                Outcome::OpenFolder(PathBuf::from(typed))
+            }
+            PromptKind::Tasks => match prompt.selected() {
+                Some(entry) => Outcome::RunTask(entry.id.clone()),
+                None => Outcome::Message(format!("no task matches `{}`", prompt.text())),
+            },
             PromptKind::CodeActions => match prompt.selected() {
                 Some(entry) => Outcome::CodeAction(entry.id.clone()),
                 None => Outcome::Message(format!("no action matches `{}`", prompt.text())),
@@ -3621,6 +3792,12 @@ impl Session {
         let Some((name, _)) = self.seed_from_document() else {
             return Outcome::Message("put the cursor on a name to rename it".to_owned());
         };
+        self.offer_rename_seeded(name)
+    }
+
+    /// Opens the rename prompt pre-filled with a server-validated placeholder or span text.
+    pub fn offer_rename_seeded(&mut self, name: String) -> Outcome {
+        self.rename_original = Some(name.clone());
         self.prompt = Some(Prompt::seeded(PromptKind::Rename, name));
         self.refresh_context();
         Outcome::Handled
@@ -4368,6 +4545,25 @@ impl Session {
         self.new_terminal()
     }
 
+    /// Prepares the panel to host a dedicated task terminal, returning `(id, cols, rows)`
+    /// or `None` when the window is too small to display the panel.
+    pub fn allocate_task_terminal(&mut self) -> Option<(u32, u16, u16)> {
+        self.panel_view = PanelView::Terminal;
+        self.panel = true;
+        let (width, height) = self.screen;
+        self.resize(width, height);
+        let (cols, rows) = self.terminal_area()?;
+        self.focus = Focus::Panel;
+        self.refresh_context();
+        let id = self.next_terminal_id;
+        self.next_terminal_id += 1;
+        Some((
+            id,
+            cols.min(usize::from(u16::MAX)) as u16,
+            rows.min(usize::from(u16::MAX)) as u16,
+        ))
+    }
+
     /// `` ctrl+shift+` ``: starts another shell in a terminal of its own, and
     /// shows it.
     fn new_terminal(&mut self) -> Outcome {
@@ -4386,6 +4582,45 @@ impl Session {
             id,
             cols: cols.min(usize::from(u16::MAX)) as u16,
             rows: rows.min(usize::from(u16::MAX)) as u16,
+        }
+    }
+
+    /// Switches the panel to terminal `index` (0-based in display order) and
+    /// focuses it.
+    pub fn select_terminal(&mut self, index: usize) -> Outcome {
+        if index >= self.terminals.len() {
+            return Outcome::Handled;
+        }
+        self.prompt = None;
+        self.active_terminal = index;
+        self.panel_view = PanelView::Terminal;
+        self.panel = true;
+        self.focus_region(Focus::Panel)
+    }
+
+    /// Closes terminal `index` (0-based in display order), returning its process ID
+    /// for the frontend to terminate.
+    pub fn close_terminal_at(&mut self, index: usize) -> Outcome {
+        if index >= self.terminals.len() {
+            return Outcome::Handled;
+        }
+        let closed = self.terminals.remove(index);
+        if self.terminals.is_empty() {
+            self.active_terminal = 0;
+            self.show_panel(false);
+        } else if self.active_terminal >= self.terminals.len() {
+            self.active_terminal = self.terminals.len() - 1;
+        } else if index < self.active_terminal {
+            self.active_terminal -= 1;
+        }
+        self.refresh_context();
+        Outcome::KillTerminal(closed.id())
+    }
+
+    /// Assigns an optional short title to terminal `id`.
+    pub fn set_terminal_title(&mut self, id: u32, title: Option<String>) {
+        if let Some(terminal) = self.terminal_mut(id) {
+            terminal.set_title(title);
         }
     }
 
@@ -4534,16 +4769,6 @@ impl Session {
         {
             return None;
         }
-        let terminal = self.terminal()?;
-        if terminal.exited().is_some() {
-            // Any key closes an exited terminal, as in VS Code. The panel
-            // stays on the next one, if there is one.
-            self.close_active_terminal();
-            if self.terminals.is_empty() {
-                return Some(self.show_panel(false));
-            }
-            return Some(Outcome::Handled);
-        }
         let resolution = self
             .keymap
             .resolve(&mut self.view.chord, *chord, &self.context);
@@ -4556,6 +4781,16 @@ impl Session {
             // A chord prefix such as `ctrl+k` is the shell's in the terminal.
             Resolution::Pending { .. } => self.view.chord.reset(),
             _ => {}
+        }
+        let terminal = self.terminal()?;
+        if terminal.exited().is_some() {
+            // Any non-editor key closes an exited terminal, as in VS Code. The
+            // panel stays on the next one, if there is one.
+            self.close_active_terminal();
+            if self.terminals.is_empty() {
+                return Some(self.show_panel(false));
+            }
+            return Some(Outcome::Handled);
         }
         let at = self.active_terminal;
         let terminal = self.terminals.get_mut(at)?;
@@ -4592,6 +4827,36 @@ impl Session {
         self.focus_group(group);
         let at = self.position_under(row, col);
         let unit = self.unit_at(at, click.count);
+        if click.alt && !click.extend {
+            if self.view.selections.len() > 1 {
+                let remaining: Vec<deco_core::Selection> = self
+                    .view
+                    .selections
+                    .iter()
+                    .copied()
+                    .filter(|existing| {
+                        if existing.is_empty() {
+                            existing.active != at
+                        } else {
+                            at < existing.start() || at > existing.end()
+                        }
+                    })
+                    .collect();
+                if remaining.len() < self.view.selections.len() {
+                    let primary = remaining.len().saturating_sub(1);
+                    self.view.selections = deco_core::SelectionSet::from_vec(remaining, primary);
+                    self.text_drag = None;
+                    self.refresh_context();
+                    return Outcome::Handled;
+                }
+            }
+            self.view
+                .selections
+                .add(deco_core::Selection::new(unit.start, unit.end));
+            self.text_drag = None;
+            self.refresh_context();
+            return Outcome::Handled;
+        }
         let selection = if click.extend {
             let anchor = self.view.selections.primary().anchor;
             deco_core::Selection::new(anchor, at)
@@ -4936,6 +5201,85 @@ impl Session {
         }
         self.panel_view = PanelView::Problems;
         self.focus_region(Focus::Panel)
+    }
+
+    /// `ctrl+shift+u`: shows the output view and gives it the keyboard, or hides
+    /// the panel when the output view already has focus.
+    fn toggle_output(&mut self) -> Outcome {
+        if self.focus == Focus::Panel && self.panel_view == PanelView::Output {
+            return self.show_panel(false);
+        }
+        self.panel_view = PanelView::Output;
+        self.focus_region(Focus::Panel)
+    }
+
+    /// Appends one or more lines to the Output panel under `[channel]`.
+    pub fn append_output(&mut self, channel: &str, message: &str) {
+        let mut added = 0usize;
+        for raw_line in message.lines() {
+            let clean = raw_line.trim_end_matches('\r');
+            if clean.is_empty() {
+                continue;
+            }
+            self.output_lines.push(format!("[{channel}] {clean}"));
+            added += 1;
+        }
+        if added == 0 && !message.trim().is_empty() {
+            self.output_lines
+                .push(format!("[{channel}] {}", message.trim()));
+            added = 1;
+        }
+        if self.output_back > 0 {
+            self.output_back = self.output_back.saturating_add(added);
+        }
+        if self.output_lines.len() > MAX_OUTPUT_LINES {
+            let excess = self.output_lines.len() - MAX_OUTPUT_LINES;
+            self.output_lines.drain(..excess);
+            self.output_back = self
+                .output_back
+                .min(self.output_lines.len().saturating_sub(1));
+        }
+    }
+
+    /// All lines currently buffered in the Output panel.
+    pub fn output_lines(&self) -> &[String] {
+        &self.output_lines
+    }
+
+    /// How many lines the Output panel is scrolled back from the newest line.
+    pub fn output_back(&self) -> usize {
+        self.output_back
+    }
+
+    /// Clears all lines in the Output panel.
+    pub fn clear_output(&mut self) -> Outcome {
+        self.output_lines.clear();
+        self.output_back = 0;
+        Outcome::Message("Output cleared".to_owned())
+    }
+
+    /// Scrolls the Output panel by `rows` (`< 0` towards older lines, `> 0` towards newest).
+    pub fn scroll_output(&mut self, rows: isize) -> Outcome {
+        let max_back = self.output_lines.len().saturating_sub(1) as isize;
+        let next = (self.output_back as isize - rows).clamp(0, max_back);
+        self.output_back = next as usize;
+        Outcome::Handled
+    }
+
+    fn output_key(&mut self, command: &str) -> Outcome {
+        match command {
+            "list.focusUp" => self.scroll_output(-1),
+            "list.focusDown" => self.scroll_output(1),
+            "list.focusFirst" => {
+                self.output_back = self.output_lines.len().saturating_sub(1);
+                Outcome::Handled
+            }
+            "list.focusLast" => {
+                self.output_back = 0;
+                Outcome::Handled
+            }
+            _ => Outcome::Handled,
+        }
     }
 
     /// A `list.*` key in the problems view. `list.select` opens the file at
@@ -5318,6 +5662,7 @@ impl Session {
         if index == active {
             self.diagnostics.clear();
             self.semantic_tokens.clear();
+            self.document_highlights.clear();
         } else if index < active {
             if let Some(tab) = self.left.get_mut(index) {
                 tab.diagnostics.clear();
@@ -6066,7 +6411,9 @@ impl Session {
 
     /// Reports why branches or a checkout preview could not be obtained.
     pub fn git_checkout_failed(&mut self, reason: &str) {
-        self.status = Some(format!("could not switch branches: {reason}"));
+        let message = format!("could not switch branches: {reason}");
+        self.append_output("git", &message);
+        self.status = Some(message);
         self.refresh_context();
     }
 
@@ -6076,7 +6423,9 @@ impl Session {
     /// the current index, and a predicted state would diverge as soon as a hook
     /// changed something.
     pub fn git_operation_done(&mut self, operation: &deco_scm::Operation) {
-        self.status = Some(operation.describe());
+        let summary = operation.describe();
+        self.append_output("git", &summary);
+        self.status = Some(summary);
         match operation {
             deco_scm::Operation::Checkout(_) => {
                 self.checkout_completed = true;
@@ -6100,7 +6449,9 @@ impl Session {
 
     /// Reports that one could not be carried out.
     pub fn git_operation_failed(&mut self, operation: &deco_scm::Operation, reason: &str) {
-        self.status = Some(format!("could not {}: {reason}", operation.attempted()));
+        let message = format!("could not {}: {reason}", operation.attempted());
+        self.append_output("git", &message);
+        self.status = Some(message);
         // Request the status again anyway. A failure usually means the view's
         // state of the index was out of date.
         self.scm_changed();
@@ -6482,6 +6833,9 @@ impl Session {
     fn explorer_key(&mut self, command: &str) -> Outcome {
         if self.focus == Focus::Panel && self.panel_view == PanelView::Problems {
             return self.problems_key(command);
+        }
+        if self.focus == Focus::Panel && self.panel_view == PanelView::Output {
+            return self.output_key(command);
         }
         if self.focus != Focus::SideBar {
             return Outcome::Handled;
@@ -11145,6 +11499,7 @@ mod tests {
     const DOUBLE: Click = Click {
         count: 2,
         extend: false,
+        alt: false,
     };
 
     #[test]
@@ -11176,6 +11531,7 @@ mod tests {
             Click {
                 count: 3,
                 extend: false,
+                alt: false,
             },
         );
         assert_eq!(selected_text(&s), "one two\n");
@@ -11193,6 +11549,7 @@ mod tests {
             Click {
                 count: 1,
                 extend: true,
+                alt: false,
             },
         );
         assert_eq!(selected_text(&s), "ne t");
@@ -13683,12 +14040,12 @@ mod tests {
     fn an_unimplemented_command_says_which_feature_it_is() {
         let mut s = searchable("x\n");
         assert_eq!(
-            s.run("workbench.action.files.openFolder", None, 0),
-            Outcome::Message("Open Folder is not implemented yet".to_owned())
+            s.run("deco.remote.showMenu", None, 0),
+            Outcome::Message("Remote Menu is not implemented yet".to_owned())
         );
         assert_eq!(
             s.status.as_deref(),
-            Some("Open Folder is not implemented yet")
+            Some("Remote Menu is not implemented yet")
         );
     }
 
@@ -14269,7 +14626,7 @@ mod tests {
             "Go to Line",
         ));
         press(&mut s, "ctrl+shift+p");
-        for c in "go to".chars() {
+        for c in "go to line".chars() {
             press(&mut s, &c.to_string().replace(' ', "space"));
         }
         press(&mut s, "enter");
@@ -14480,5 +14837,118 @@ mod tests {
         // Close other editors keeps the dirty background tab.
         s.run("workbench.action.closeOtherEditors", None, 0);
         assert_eq!(s.tab_count(), 2);
+    }
+
+    #[test]
+    fn alt_click_adds_and_removes_extra_cursors() {
+        let mut s = session();
+        s.resize(80, 24);
+        s.open(PathBuf::from("/w/a.txt"), "alpha\nbeta\ngamma\n");
+        let col = crate::layout::gutter_width(&s.document) + 2;
+        let alt_click = Click {
+            count: 1,
+            extend: false,
+            alt: true,
+        };
+        s.click_text(0, 0, col, Click::SINGLE);
+        assert_eq!(s.view.selections.len(), 1);
+
+        s.click_text(0, 1, col, alt_click);
+        assert_eq!(s.view.selections.len(), 2);
+        s.click_text(0, 2, col, alt_click);
+        assert_eq!(s.view.selections.len(), 3);
+
+        // Alt+clicking an existing cursor removes it when multiple cursors exist.
+        s.click_text(0, 1, col, alt_click);
+        assert_eq!(s.view.selections.len(), 2);
+
+        s.run("type", Some(&json!({"text": "X"})), 0);
+        assert_eq!(s.document.buffer.text(), "alXpha\nbeta\ngaXmma\n");
+    }
+
+    #[test]
+    fn quick_open_transitions_to_commands_on_gt_and_symbols_on_at() {
+        let mut s = session();
+        s.open(PathBuf::from("/w/main.rs"), "fn main() {}\nfn greet() {}\n");
+        s.frontend_commands.push(commands::PaletteEntry::new(
+            "workbench.action.gotoSymbol",
+            "Go to Symbol in Editor",
+        ));
+        s.context.set("editorHasDocumentSymbolProvider", true);
+
+        // `>` transitions Quick Open into Command Palette with any trailing query.
+        s.offer_files(vec![commands::PaletteEntry::new("/w/main.rs", "main.rs")]);
+        s.dispatch("type", Some(&json!({"text": ">goto line"})), 0);
+        assert_eq!(
+            s.prompt.as_ref().map(Prompt::kind),
+            Some(PromptKind::Commands)
+        );
+        assert_eq!(s.prompt.as_ref().map(Prompt::text), Some("goto line"));
+
+        // `@` transitions Quick Open into Document Symbols and preserves typed text
+        // while awaiting `offer_symbols`.
+        s.offer_files(vec![commands::PaletteEntry::new("/w/main.rs", "main.rs")]);
+        assert_eq!(
+            s.dispatch("type", Some(&json!({"text": "@"})), 0),
+            Outcome::Frontend("workbench.action.gotoSymbol".to_owned())
+        );
+        assert_eq!(
+            s.prompt.as_ref().map(Prompt::kind),
+            Some(PromptKind::Symbols)
+        );
+        s.dispatch("type", Some(&json!({"text": "gre"})), 0);
+        assert_eq!(s.document.buffer.text(), "fn main() {}\nfn greet() {}\n");
+
+        s.offer_symbols(vec![
+            commands::PaletteEntry::at("/w/main.rs", "main", Position::new(0, 3)),
+            commands::PaletteEntry::at("/w/main.rs", "greet", Position::new(1, 3)),
+        ]);
+        let prompt = s.prompt.as_ref().expect("symbols prompt stays open");
+        assert_eq!(prompt.kind(), PromptKind::Symbols);
+        assert_eq!(prompt.text(), "gre");
+        assert_eq!(prompt.selected().map(|e| e.title.as_str()), Some("greet"));
+    }
+
+    #[test]
+    fn output_panel_toggles_scrolls_and_clears_and_terminal_tabs_select() {
+        let mut s = session();
+        s.resize(100, 30);
+        s.append_output("lsp", "started rust-analyzer\nindexed crate");
+        s.append_output("task", "cargo check");
+        assert_eq!(
+            s.output_lines(),
+            &[
+                "[lsp] started rust-analyzer".to_owned(),
+                "[lsp] indexed crate".to_owned(),
+                "[task] cargo check".to_owned(),
+            ]
+        );
+
+        s.run("workbench.action.output.toggleOutput", None, 0);
+        assert_eq!(s.panel_view(), PanelView::Output);
+        assert_eq!(s.focus(), Focus::Panel);
+        assert_eq!(s.context.get("outputFocus"), Some(&json!(true)));
+
+        press(&mut s, "up");
+        assert_eq!(s.output_back(), 1);
+        press(&mut s, "home");
+        assert_eq!(s.output_back(), 2);
+        press(&mut s, "end");
+        assert_eq!(s.output_back(), 0);
+
+        s.run("workbench.output.action.clearOutput", None, 0);
+        assert!(s.output_lines().is_empty());
+
+        // Select between multiple terminals directly by tab index.
+        s.run("workbench.action.terminal.toggleTerminal", None, 0);
+        s.terminal_started(1, 100, 8);
+        s.run("workbench.action.terminal.new", None, 0);
+        s.terminal_started(2, 100, 8);
+        assert_eq!(s.active_terminal(), 1);
+        s.select_terminal(0);
+        assert_eq!(s.active_terminal(), 0);
+        assert_eq!(s.panel_view(), PanelView::Terminal);
+        assert_eq!(s.close_terminal_at(0), Outcome::KillTerminal(1));
+        assert_eq!(s.terminals().len(), 1);
     }
 }

@@ -96,6 +96,11 @@ pub enum Hit {
         /// The column.
         col: usize,
     },
+    /// Tab `index` of the terminal panel header when multiple terminals exist.
+    TerminalTab {
+        /// Which terminal, in display order.
+        index: usize,
+    },
     /// The panel, outside any list or screen: its heading or a blank row.
     Panel,
     /// Row `row` of an open prompt's list, counted from the first row drawn.
@@ -181,6 +186,9 @@ fn text_area_hit(session: &Session, width: usize, height: usize, col: usize, row
     if let Some(rect) = regions.panel.filter(|rect| contains(rect, col, row)) {
         let (inside_row, inside_col) = (row - rect.y, col - rect.x);
         let Some(content_row) = inside_row.checked_sub(1) else {
+            if let Some(index) = crate::render::terminal_tab_at(session, rect.width, inside_col) {
+                return Hit::TerminalTab { index };
+            }
             return Hit::Panel;
         };
         if session.panel_view() == PanelView::Problems {
@@ -195,7 +203,7 @@ fn text_area_hit(session: &Session, width: usize, height: usize, col: usize, row
                 Hit::Panel
             };
         }
-        if session.terminal().is_some() {
+        if session.panel_view() == PanelView::Terminal && session.terminal().is_some() {
             return Hit::Terminal {
                 row: content_row,
                 col: inside_col,
@@ -323,5 +331,25 @@ mod tests {
         let rect = s.regions_for(80, 19).side_bar.expect("a side bar");
         assert_eq!(hit(&s, 80, 20, rect.x, 0), Hit::SideBarHeading);
         assert_eq!(hit(&s, 80, 20, rect.x, 2), Hit::SideBar { line: 0 });
+    }
+
+    #[test]
+    fn multiple_terminals_expose_clickable_header_tabs() {
+        let mut s = session();
+        s.resize(80, 23);
+        s.run("workbench.action.terminal.toggleTerminal", None, 0);
+        s.terminal_started(1, 80, 7);
+        s.run("workbench.action.terminal.new", None, 0);
+        s.terminal_started(2, 80, 7);
+        let panel = s.regions_for(80, 23).panel.expect("panel is visible");
+        // Prefix ` TERMINAL 2/2  ` is 15 columns; `[1]` / ` 1 ` is 3 columns + 1 space, `[2]` is 3 columns.
+        assert_eq!(
+            hit(&s, 80, 24, panel.x + 15, panel.y),
+            Hit::TerminalTab { index: 0 }
+        );
+        assert_eq!(
+            hit(&s, 80, 24, panel.x + 19, panel.y),
+            Hit::TerminalTab { index: 1 }
+        );
     }
 }

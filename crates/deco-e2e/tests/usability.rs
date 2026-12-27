@@ -242,3 +242,173 @@ fn zen_mode_middle_click_tab_close_and_prompt_wheel_scroll_work() {
     let after = editor.screen().line(2).to_owned();
     assert_ne!(before, after, "wheel over prompt list should scroll rows");
 }
+
+#[test]
+fn bracket_navigation_auto_surround_auto_closing_delete_and_alt_click_work() {
+    let scenario =
+        Scenario::new("brackets-and-alt-click").file("code.rs", "fn f() {\n    (a + b)\n}\n");
+    let mut editor = scenario.launch(&["code.rs"]);
+
+    // Jump to matching bracket (`ctrl+shift+\`) from `{` at line 1 col 8 to `}` at line 3 col 1.
+    editor.press("end");
+    editor.press("left");
+    editor.press("ctrl+shift+\\");
+    editor.screen().assert_status("Ln 3, Col 1");
+    editor.press("ctrl+shift+\\");
+    editor.screen().assert_status("Ln 1, Col 8");
+
+    // Select to bracket on line 2 (`(a + b)`) and auto-surround with `[` -> `[(a + b)]`.
+    editor.press("down");
+    editor.press("home");
+    editor.press_times("right", 5);
+    editor.palette("Select to Bracket");
+    editor.type_text("[");
+    assert_eq!(editor.text(), "fn f() {\n    [(a + b)]\n}\n");
+
+    // Auto-closing delete: typing `(` inserts `()`, and Backspace deletes both characters.
+    editor.press("end");
+    editor.type_text("(");
+    assert_eq!(editor.text(), "fn f() {\n    [(a + b)]()\n}\n");
+    editor.press("backspace");
+    assert_eq!(editor.text(), "fn f() {\n    [(a + b)]\n}\n");
+
+    // Alt+click adds a second cursor on line 1, and typing inserts at both cursors.
+    editor.press("ctrl+home");
+    let gutter = deco_editor::layout::gutter_width(&editor.session().document) as u16;
+    // Single tab -> no tab bar row; row 0 is line 1, row 1 is line 2.
+    editor.alt_click(gutter, 1);
+    assert_eq!(editor.session().view.selections.len(), 2);
+    editor.type_text("// ");
+    assert_eq!(editor.text(), "// fn f() {\n//     [(a + b)]\n}\n");
+}
+
+#[test]
+fn quick_open_gt_transitions_to_commands_and_open_folder_switches_workspace() {
+    let scenario = Scenario::new("quick-open-and-open-folder").file("notes.txt", "beta\nalpha\n");
+    let other_ws = scenario.home().join("other-project");
+    std::fs::create_dir_all(other_ws.join(".vscode")).unwrap();
+    std::fs::create_dir_all(other_ws.join("src")).unwrap();
+    std::fs::write(
+        other_ws.join(".vscode/settings.json"),
+        r#"{ "editor.tabSize": 2, "editor.insertSpaces": true }"#,
+    )
+    .unwrap();
+    std::fs::write(other_ws.join("src/switched.rs"), "fn switched() {}\n").unwrap();
+
+    let mut editor = scenario.launch(&["notes.txt"]);
+
+    // Leading `>` inside Quick Open (`ctrl+p`) switches seamlessly to Command Palette.
+    editor.press("ctrl+a");
+    editor.quick_open(">Sort Lines Ascending");
+    assert_eq!(editor.text(), "alpha\nbeta\n");
+
+    // `ctrl+k ctrl+o` (`File: Open Folder…`) dynamically switches workspace root & settings.
+    editor.press_all("ctrl+k ctrl+o");
+    editor.press("ctrl+a");
+    editor.type_text(&other_ws.display().to_string());
+    editor.press("enter");
+
+    editor.quick_open("src/switched.rs");
+    assert!(
+        editor
+            .path()
+            .is_some_and(|p| p.ends_with("src/switched.rs")),
+        "expected switched.rs in new workspace, got {:?}",
+        editor.path()
+    );
+    editor.press("home");
+    editor.press("tab");
+    assert_eq!(
+        editor.text(),
+        "  fn switched() {}\n",
+        "new workspace .vscode/settings.json tabSize=2 should take effect"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn task_runner_populates_problems_and_output_view_and_terminal_tabs_switch_on_click() {
+    let scenario = Scenario::new("tasks-output-and-term-tabs")
+        .size(100, 24)
+        .user_settings(
+            r#"{
+                "terminal.integrated.defaultProfile.linux": "sh",
+                "terminal.integrated.defaultProfile.osx": "sh",
+                "terminal.integrated.profiles.linux": { "sh": { "path": "/bin/sh", "env": { "PS1": "ready$ " } } },
+                "terminal.integrated.profiles.osx": { "sh": { "path": "/bin/sh", "env": { "PS1": "ready$ " } } }
+            }"#,
+        )
+        .file(
+            ".vscode/tasks.json",
+            r#"{
+                "version": "2.0.0",
+                "tasks": [
+                    {
+                        "label": "hostile-autorun",
+                        "type": "shell",
+                        "command": "touch autoran_should_not_exist",
+                        "runOptions": { "runOn": "folderOpen" }
+                    },
+                    {
+                        "label": "check",
+                        "type": "shell",
+                        "command": "printf 'error[E0425]: cannot find value missing_val\\n --> src/lib.rs:2:5\\n'",
+                        "group": { "kind": "build", "isDefault": true },
+                        "problemMatcher": "$rustc"
+                    }
+                ]
+            }"#,
+        )
+        .file("src/lib.rs", "pub fn f() {\n    missing_val;\n}\n");
+
+    let mut editor = scenario.launch(&["src/lib.rs"]);
+    assert!(
+        !editor.exists("autoran_should_not_exist"),
+        "runOn: folderOpen tasks must never run automatically"
+    );
+
+    // Run default build task (`ctrl+shift+b`) and wait for `$rustc` diagnostic to arrive.
+    editor.press("ctrl+shift+b");
+    editor.settle_until("task diagnostic to arrive", |editor| {
+        editor.session().diagnostic_counts().errors == 1
+    });
+
+    // F8 jumps to line 2 col 5 reported by `$rustc` problem matcher.
+    editor.palette("View: Focus Active Editor Group");
+    editor.press("ctrl+home");
+    editor.press("f8");
+    editor.screen().assert_status("Ln 2, Col 5");
+
+    // Problems panel (`ctrl+shift+m`) shows the parsed diagnostic message.
+    editor.press("ctrl+shift+m");
+    editor.screen().assert_shows("PROBLEMS");
+    editor
+        .screen()
+        .assert_shows("cannot find value missing_val");
+
+    // Output panel (`ctrl+shift+u`) shows `[task]` log entries and supports `View: Clear Output`.
+    editor.press("ctrl+shift+u");
+    editor.screen().assert_shows("OUTPUT");
+    editor.screen().assert_shows("[task]");
+    editor.palette("View: Clear Output");
+    editor.screen().assert_shows("No output logged yet.");
+
+    // Open a second terminal (`ctrl+shift+` ` switches to Terminal view and creates #2
+    // alongside the `1: check` task terminal) and click tab 1 in the header row.
+    editor.press("ctrl+shift+`");
+    editor.settle_until("second terminal to appear", |editor| {
+        editor.session().terminals().len() == 2
+    });
+    assert_eq!(editor.session().active_terminal(), 1);
+
+    let screen = editor.screen();
+    let header_row = (0..24u16)
+        .find(|&r| screen.line(r as usize).contains("TERMINAL 2/2"))
+        .expect("terminal header row should be visible");
+    let tab1_col = screen
+        .line(header_row as usize)
+        .find("1: check")
+        .expect("first task terminal tab should appear in header") as u16;
+    editor.click(tab1_col, header_row);
+    assert_eq!(editor.session().active_terminal(), 0);
+}

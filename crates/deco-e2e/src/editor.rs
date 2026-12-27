@@ -324,6 +324,22 @@ impl Editor {
         )
     }
 
+    /// [`Editor::click`] with alt held, adding or removing a secondary cursor.
+    pub fn alt_click(&mut self, col: u16, row: u16) -> &mut Self {
+        self.mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            col,
+            row,
+            KeyModifiers::ALT,
+        );
+        self.mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            col,
+            row,
+            KeyModifiers::ALT,
+        )
+    }
+
     /// Presses the primary button at one cell, drags to another, and
     /// releases it there.
     pub fn drag(&mut self, from: (u16, u16), to: (u16, u16)) -> &mut Self {

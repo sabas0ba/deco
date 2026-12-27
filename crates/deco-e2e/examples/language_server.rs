@@ -53,7 +53,13 @@ fn serve(role: &str) -> i32 {
                 // determine whether keys such as `f12` are bound. Claiming extra
                 // capabilities would prevent testing an unbound key.
                 let offers_hover = role != "no-hover";
-                let offers_rename = role != "no-rename";
+                let rename = if role == "no-rename" {
+                    serde_json::Value::Bool(false)
+                } else if role == "prepare-rename" {
+                    serde_json::json!({"prepareProvider": true})
+                } else {
+                    serde_json::Value::Bool(true)
+                };
                 let completion = if role == "no-completion" {
                     serde_json::Value::Null
                 } else {
@@ -76,8 +82,9 @@ fn serve(role: &str) -> i32 {
                             "hoverProvider": offers_hover,
                             "definitionProvider": true,
                             "referencesProvider": true,
+                            "documentHighlightProvider": role != "no-highlight",
                             "documentSymbolProvider": true,
-                            "renameProvider": offers_rename,
+                            "renameProvider": rename,
                             // With resolve support, to test code actions that
                             // arrive without an edit and must be resolved.
                             "codeActionProvider": {"resolveProvider": true},
@@ -278,6 +285,61 @@ fn serve(role: &str) -> i32 {
                 send(
                     &mut output,
                     &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": action}),
+                );
+            }
+            "textDocument/prepareRename" => {
+                let line = params["position"]["line"].as_u64().unwrap_or(0);
+                // Line 1 (`    greet("world");`) and line 4 (`fn greet...`) hold `greet`;
+                // line 0 (`fn main() {`) is declined so scenarios can verify both outcomes.
+                let result = if line == 1 {
+                    serde_json::json!({
+                        "range": {
+                            "start": {"line": 1, "character": 4},
+                            "end": {"line": 1, "character": 9},
+                        },
+                        "placeholder": "greet",
+                    })
+                } else if line == 4 {
+                    serde_json::json!({
+                        "range": {
+                            "start": {"line": 4, "character": 3},
+                            "end": {"line": 4, "character": 8},
+                        },
+                        "placeholder": "greet",
+                    })
+                } else {
+                    serde_json::Value::Null
+                };
+                send(
+                    &mut output,
+                    &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
+                );
+            }
+            "textDocument/documentHighlight" => {
+                let line = params["position"]["line"].as_u64().unwrap_or(0);
+                let result = if line == 1 || line == 4 {
+                    serde_json::json!([
+                        {
+                            "range": {
+                                "start": {"line": 1, "character": 4},
+                                "end": {"line": 1, "character": 9},
+                            },
+                            "kind": 2,
+                        },
+                        {
+                            "range": {
+                                "start": {"line": 4, "character": 3},
+                                "end": {"line": 4, "character": 8},
+                            },
+                            "kind": 3,
+                        },
+                    ])
+                } else {
+                    serde_json::json!([])
+                };
+                send(
+                    &mut output,
+                    &serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result}),
                 );
             }
             // Both occurrences of `greet` in the open file, and the one in

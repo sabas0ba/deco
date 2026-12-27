@@ -65,6 +65,7 @@ struct Palette {
     selection_fg: Option<Rgba>,
     find_match_bg: Rgba,
     find_highlight_bg: Rgba,
+    occurrence_bg: Rgba,
     whitespace_fg: Rgba,
     /// The marker for a bidirectional formatting character.
     bidi_fg: Rgba,
@@ -135,6 +136,11 @@ impl Palette {
                 .color("editor.findMatchHighlightBackground")
                 .map(|c| c.over(bg))
                 .unwrap_or(fg),
+            occurrence_bg: theme
+                .color("editor.selectionHighlightBackground")
+                .or_else(|| theme.color("editor.wordHighlightBackground"))
+                .map(|c| c.over(bg))
+                .unwrap_or_else(|| Rgba { a: 0x30, ..fg }.over(bg)),
             whitespace_fg: theme
                 .color("editorWhitespace.foreground")
                 .map(|c| c.over(bg))
@@ -488,6 +494,7 @@ impl Region {
             Self::SideBar if session.explorer().is_some() => "EXPLORER",
             Self::SideBar => "SIDE BAR",
             Self::Panel if session.panel_view() == deco_editor::PanelView::Problems => "PROBLEMS",
+            Self::Panel if session.panel_view() == deco_editor::PanelView::Output => "OUTPUT",
             Self::Panel if session.terminal().is_some() => "TERMINAL",
             Self::Panel => "PANEL",
         }
@@ -543,12 +550,21 @@ fn region_rows(session: &Session, rect: Rect, region: Region, palette: &Palette)
     };
 
     let mut rows: Vec<Row> = Vec::with_capacity(rect.height);
-    rows.push(region_line(
-        &region.title(session),
-        rect.width,
-        title_fg,
-        title_bg,
-    ));
+    if region == Region::Panel
+        && session.panel_view() == deco_editor::PanelView::Terminal
+        && session.terminals().len() > 1
+    {
+        rows.push(terminal_header_row(
+            session, rect.width, palette, title_fg, title_bg,
+        ));
+    } else {
+        rows.push(region_line(
+            &region.title(session),
+            rect.width,
+            title_fg,
+            title_bg,
+        ));
+    }
     if region == Region::Panel && session.panel_view() == deco_editor::PanelView::Problems {
         problem_rows(session, rect, &mut rows, palette, fg, bg);
         while rows.len() < rect.height {
@@ -557,9 +573,19 @@ fn region_rows(session: &Session, rect: Rect, region: Region, palette: &Palette)
         rows.truncate(rect.height);
         return rows;
     }
+    if region == Region::Panel && session.panel_view() == deco_editor::PanelView::Output {
+        output_rows(session, rect, &mut rows, fg, bg);
+        while rows.len() < rect.height {
+            rows.push(region_line("", rect.width, fg, bg));
+        }
+        rows.truncate(rect.height);
+        return rows;
+    }
     // The terminal fills the panel below its title, with no blank row: its
     // size is the one `Session::terminal_area` gives the shell.
-    if let (Region::Panel, Some(terminal)) = (region, session.terminal()) {
+    if let (Region::Panel, deco_editor::PanelView::Terminal, Some(terminal)) =
+        (region, session.panel_view(), session.terminal())
+    {
         let colors = crate::terminal::Colors::from_theme(theme, &session.settings, fg, bg);
         let height = rect.height.saturating_sub(1);
         rows.extend(crate::terminal::rows(terminal, &colors, rect.width, height));
@@ -607,6 +633,135 @@ fn region_rows(session: &Session, rect: Rect, region: Region, palette: &Palette)
     }
     rows.truncate(rect.height);
     rows
+}
+
+/// Returns the terminal tab index under column `col` (0-based from the panel's left edge)
+/// on the terminal panel header row when multiple terminals exist.
+pub(crate) fn terminal_tab_at(session: &Session, width: usize, col: usize) -> Option<usize> {
+    if session.panel_view() != deco_editor::PanelView::Terminal || session.terminals().len() <= 1 {
+        return None;
+    }
+    let count = session.terminals().len();
+    let prefix = format!(" TERMINAL {}/{count}  ", session.active_terminal() + 1);
+    let mut used = columns(&prefix);
+    if used >= width {
+        return None;
+    }
+    for (index, terminal) in session.terminals().iter().enumerate() {
+        let label = terminal_tab_label(index, index == session.active_terminal(), terminal.title());
+        let tab_cols = columns(&label);
+        if used + tab_cols > width {
+            break;
+        }
+        if col >= used && col < used + tab_cols {
+            return Some(index);
+        }
+        used += tab_cols + 1;
+    }
+    None
+}
+
+fn terminal_tab_label(index: usize, active: bool, title: Option<&str>) -> String {
+    let inner = match title {
+        Some(title) if !title.is_empty() => format!("{}: {title}", index + 1),
+        _ => (index + 1).to_string(),
+    };
+    if active {
+        format!("[{inner}]")
+    } else {
+        format!(" {inner} ")
+    }
+}
+
+fn terminal_header_row(
+    session: &Session,
+    width: usize,
+    palette: &Palette,
+    title_fg: Rgba,
+    title_bg: Rgba,
+) -> Row {
+    let count = session.terminals().len();
+    let active = session.active_terminal();
+    let prefix = format!(" TERMINAL {}/{count}  ", active + 1);
+    if columns(&prefix) >= width {
+        return region_line(
+            &format!("TERMINAL {}/{count}", active + 1),
+            width,
+            title_fg,
+            title_bg,
+        );
+    }
+    let active_bg = session
+        .theme
+        .color("tab.activeBackground")
+        .unwrap_or(palette.bg);
+    let active_fg = session
+        .theme
+        .color("tab.activeForeground")
+        .unwrap_or(palette.fg);
+
+    let mut spans = vec![Span {
+        text: prefix.clone(),
+        fg: title_fg,
+        bg: title_bg,
+        italic: false,
+    }];
+    let mut used = columns(&prefix);
+    for (index, terminal) in session.terminals().iter().enumerate() {
+        let is_active = index == active;
+        let label = terminal_tab_label(index, is_active, terminal.title());
+        let tab_cols = columns(&label);
+        if used + tab_cols > width {
+            break;
+        }
+        let (fg, bg) = if is_active {
+            (active_fg, active_bg)
+        } else {
+            (title_fg, title_bg)
+        };
+        spans.push(Span {
+            text: label,
+            fg,
+            bg,
+            italic: false,
+        });
+        used += tab_cols;
+        if used < width {
+            spans.push(Span {
+                text: " ".to_owned(),
+                fg: title_fg,
+                bg: title_bg,
+                italic: false,
+            });
+            used += 1;
+        }
+    }
+    if used < width {
+        spans.push(blank(width - used, title_bg));
+    }
+    Row { spans }
+}
+
+fn output_rows(session: &Session, rect: Rect, rows: &mut Vec<Row>, fg: Rgba, bg: Rgba) {
+    let height = rect.height.saturating_sub(rows.len());
+    if height == 0 {
+        return;
+    }
+    let lines = session.output_lines();
+    if lines.is_empty() {
+        rows.push(region_line(
+            "No output logged yet.",
+            rect.width,
+            dim(fg, bg),
+            bg,
+        ));
+        return;
+    }
+    let end = lines.len().saturating_sub(session.output_back());
+    let start = end.saturating_sub(height);
+    for line in &lines[start..end] {
+        rows.push(region_line(line, rect.width, fg, bg));
+    }
 }
 
 /// The source-control view: a heading per group, then its files.
@@ -1519,6 +1674,11 @@ fn line_spans(
     } else {
         Vec::new()
     };
+    let highlight_ranges = if pane.focused && pane.comparison.is_none() {
+        clipped_to_line(session.document_highlights.iter().copied(), line)
+    } else {
+        Vec::new()
+    };
 
     let covers = |ranges: &[(u32, u32)], utf16: u32| {
         ranges
@@ -1528,14 +1688,16 @@ fn line_spans(
     let cell_at = |utf16: u32| match (
         covers(&selected_ranges, utf16),
         covers(&match_ranges, utf16),
+        covers(&highlight_ranges, utf16),
     ) {
         // The current match is both selected and a match, because `Session`
         // selects the match it moves to. This gives the current match its own
         // colour, as in VS Code.
-        (true, true) => Cell::CurrentMatch,
-        (true, false) => Cell::Selected,
-        (false, true) => Cell::OtherMatch,
-        (false, false) => Cell::Plain,
+        (true, true, _) => Cell::CurrentMatch,
+        (true, false, _) => Cell::Selected,
+        (false, true, _) => Cell::OtherMatch,
+        (false, false, true) => Cell::Occurrence,
+        (false, false, false) => Cell::Plain,
     };
 
     // The server's classification of this line, when semantic highlighting is on.
@@ -1637,7 +1799,7 @@ fn line_spans(
             first,
             utf16,
             trailing_from,
-            cell != Cell::Plain,
+            matches!(cell, Cell::Selected | Cell::CurrentMatch | Cell::OtherMatch),
         );
         let single = deco_core::cluster::stand_in(cluster).is_some();
         if cluster == "\t" {
@@ -1685,7 +1847,13 @@ fn line_spans(
     // selected line break is visible. Only on the line's last row, because the
     // line break is at the end.
     let trailing = cell_at(utf16);
-    if visual.end.is_none() && trailing != Cell::Plain && column < width {
+    if visual.end.is_none()
+        && matches!(
+            trailing,
+            Cell::Selected | Cell::CurrentMatch | Cell::OtherMatch
+        )
+        && column < width
+    {
         cells.push((" ".into(), trailing, palette.fg));
         column += 1;
     }
@@ -1710,6 +1878,7 @@ fn line_spans(
             // takes precedence.
             Cell::Plain if rulers.contains(&at) => palette.ruler_bg,
             Cell::Plain => plain_bg,
+            Cell::Occurrence => palette.occurrence_bg,
             Cell::Selected => palette.selection_bg,
             Cell::CurrentMatch => palette.find_match_bg,
             Cell::OtherMatch => palette.find_highlight_bg,
@@ -1839,6 +2008,8 @@ fn semantic_highlighting(session: &Session) -> bool {
 enum Cell {
     /// Just text.
     Plain,
+    /// Inside a symbol occurrence highlighted by `textDocument/documentHighlight`.
+    Occurrence,
     /// Inside a selection.
     Selected,
     /// Inside the current find match.

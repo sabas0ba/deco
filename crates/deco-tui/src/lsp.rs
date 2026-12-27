@@ -93,8 +93,16 @@ pub struct Lsp {
     completion_request: Option<RequestId>,
     /// The formatting request in flight.
     format_request: Option<RequestId>,
+    /// The `textDocument/prepareRename` request in flight, and the cursor position tested.
+    prepare_rename_request: Option<(RequestId, Position)>,
+    /// The position validated by `prepareRename`, used when the rename prompt is accepted.
+    prepared_rename_position: Option<Position>,
     /// The rename request in flight.
     rename_request: Option<RequestId>,
+    /// The `textDocument/documentHighlight` request in flight.
+    highlight_request: Option<RequestId>,
+    /// The `(path, position)` for which `documentHighlight` was last requested.
+    highlighted_at: Option<(PathBuf, Position)>,
     /// The code-action request in flight.
     code_action_request: Option<RequestId>,
     /// The `codeAction/resolve` in flight, for the action that was chosen.
@@ -442,7 +450,11 @@ impl Lsp {
             suggest: None,
             completion_request: None,
             format_request: None,
+            prepare_rename_request: None,
+            prepared_rename_position: None,
             rename_request: None,
+            highlight_request: None,
+            highlighted_at: None,
             code_action_request: None,
             resolve_request: None,
             command_request: None,
@@ -1019,30 +1031,52 @@ impl Lsp {
         }
     }
 
-    /// Opens the rename prompt, if this server can rename at all.
-    ///
-    /// The capability is checked before the prompt opens, so the user does not
-    /// type a name only to learn that rename is not supported.
+    /// Opens the rename prompt, validating the cursor via `textDocument/prepareRename`
+    /// first when the server advertises `renameProvider.prepareProvider`.
     pub fn offer_rename(&mut self, session: &mut Session) {
-        let Some(supervisor) = self.supervisor.as_ref() else {
+        self.prepared_rename_position = None;
+        let Some(supervisor) = self.supervisor.as_mut() else {
             session.status = Some("no language server for this file".to_owned());
             return;
         };
-        if supervisor.capabilities().rename.is_none() {
+        let Some(rename_caps) = supervisor.capabilities().rename else {
             session.status = Some("this server does not offer rename".to_owned());
             return;
+        };
+        if rename_caps.prepare_provider {
+            let Some(path) = session.document.path.clone() else {
+                session.status = Some("save the file before renaming symbols".to_owned());
+                return;
+            };
+            let position = session.view.selections.primary().active;
+            match supervisor.prepare_rename(&path, position) {
+                Ok(Some(id)) => {
+                    self.prepare_rename_request = Some((id, position));
+                    session.status = Some("Checking rename…".to_owned());
+                }
+                Ok(None) => {
+                    session.status = Some("this server does not offer rename".to_owned());
+                }
+                Err(error) => self.report(session, error.to_string()),
+            }
+            return;
         }
-        session.offer_rename();
+        if let deco_editor::Outcome::Message(message) = session.offer_rename() {
+            session.status = Some(message);
+        }
     }
 
     /// Requests the edits for renaming the symbol under the cursor.
     pub fn request_rename(&mut self, session: &mut Session, new_name: &str) {
+        let position = self
+            .prepared_rename_position
+            .take()
+            .unwrap_or_else(|| session.view.selections.primary().active);
         let (Some(path), Some(supervisor)) =
             (session.document.path.clone(), self.supervisor.as_mut())
         else {
             return;
         };
-        let position = session.view.selections.primary().active;
         match supervisor.rename(&path, position, new_name) {
             Ok(Some(id)) => {
                 self.rename_request = Some(id);
@@ -1160,6 +1194,7 @@ impl Lsp {
         let (Some(path), Some(supervisor)) =
             (session.document.path.clone(), self.supervisor.as_mut())
         else {
+            session.status = Some("no document symbol provider for this file".to_owned());
             return;
         };
         match supervisor.document_symbols(&path) {
@@ -1172,6 +1207,36 @@ impl Lsp {
             }
             Err(error) => self.report(session, error.to_string()),
         }
+    }
+
+    /// Requests `textDocument/documentHighlight` when the open file or cursor position
+    /// changed since the last highlight query.
+    pub fn request_document_highlights(&mut self, session: &mut Session) -> bool {
+        let (Some(path), Some(supervisor)) =
+            (session.document.path.clone(), self.supervisor.as_mut())
+        else {
+            let had = !session.document_highlights.is_empty();
+            session.document_highlights.clear();
+            self.highlighted_at = None;
+            return had;
+        };
+        if !supervisor.capabilities().document_highlight {
+            return false;
+        }
+        let position = session.view.selections.primary().active;
+        if self.highlighted_at.as_ref() == Some(&(path.clone(), position)) {
+            return false;
+        }
+        if let Some(old_id) = self.highlight_request.take() {
+            let _ = supervisor.cancel(&old_id);
+        }
+        let had = !session.document_highlights.is_empty();
+        session.document_highlights.clear();
+        self.highlighted_at = Some((path.clone(), position));
+        if let Ok(Some(id)) = supervisor.document_highlight(&path, position) {
+            self.highlight_request = Some(id);
+        }
+        had
     }
 
     /// Requests the definition of the symbol under the cursor.
@@ -1212,6 +1277,7 @@ impl Lsp {
     ///
     /// Returns whether anything changed, so the caller can skip a repaint.
     pub fn cursor_moved(&mut self, session: &mut Session) -> bool {
+        let mut changed = self.request_document_highlights(session);
         let position = session.view.selections.primary().active;
         if self
             .hover
@@ -1220,9 +1286,9 @@ impl Lsp {
         {
             self.hover = None;
             self.sync_context(session);
-            return true;
+            changed = true;
         }
-        false
+        changed
     }
 
     /// Whether a server is running and ready.
@@ -1282,7 +1348,11 @@ impl Lsp {
         self.suggest = None;
         self.completion_request = None;
         self.format_request = None;
+        self.prepare_rename_request = None;
+        self.prepared_rename_position = None;
         self.rename_request = None;
+        self.highlight_request = None;
+        self.highlighted_at = None;
         self.code_action_request = None;
         self.resolve_request = None;
         self.command_request = None;
@@ -1381,6 +1451,7 @@ impl Lsp {
                 self.location.startup_timeout(),
             ) {
                 Ok(supervisor) => {
+                    session.append_output("lsp", &format!("started {} ({language})", config.id));
                     self.supervisor = Some(supervisor);
                     self.language = Some(language.clone());
                     self.sync_open(session, &path, &language);
@@ -1393,6 +1464,7 @@ impl Lsp {
                     let summary = error.to_string();
                     let first = summary.lines().next().unwrap_or("failed to start");
                     session.status = Some(format!("{}: {first}", config.id));
+                    session.append_output("lsp", &summary);
                     session.problems.push(summary);
                 }
             }
@@ -1430,6 +1502,7 @@ impl Lsp {
                 self.sent = Some(fingerprint(&text));
                 self.whole_next = false;
                 self.request_semantic_tokens(session);
+                self.request_document_highlights(session);
             }
             Err(error) => self.report(session, error.to_string()),
         }
@@ -1466,13 +1539,16 @@ impl Lsp {
             // token list applied to shifted text colours the wrong words. The
             // lexer's colouring alone is better until the response arrives.
             session.semantic_tokens.clear();
+            session.document_highlights.clear();
             supervisor.did_change(&path, &changes, &text)
         });
         match outcome {
             None => self.whole_next = false,
             Some(Ok(())) => {
                 self.whole_next = false;
+                self.highlighted_at = None;
                 self.request_semantic_tokens(session);
+                self.request_document_highlights(session);
             }
             Some(Err(error)) => {
                 // The edits taken are lost with the failed notification.
@@ -1553,20 +1629,23 @@ impl Lsp {
                     changed = true;
                 }
                 Update::Message { kind, message } => {
+                    session.append_output("lsp", &message);
                     // 1 is an error, 2 a warning. Lower severities are
                     // informational and are not shown in the status bar.
                     if kind <= 2 {
                         session.status = Some(message);
-                        changed = true;
                     }
+                    changed = true;
                 }
                 Update::Stopped { id, reason } => {
                     let first = reason.lines().next().unwrap_or("stopped").to_owned();
                     session.status = Some(format!("{id} stopped: {first}"));
+                    session.append_output("lsp", &format!("{id}: {reason}"));
                     session.problems.push(format!("{id}: {reason}"));
                     // No server will update or clear its diagnostics now, so
                     // they are removed.
                     session.set_diagnostics(Vec::new());
+                    session.document_highlights.clear();
                     session.clear_file_diagnostics();
                     self.supervisor = None;
                     self.language = None;
@@ -1755,7 +1834,65 @@ impl Lsp {
                     }
                     changed = true;
                 }
+                Update::PrepareRename { id, prepared } => {
+                    let Some((asked, pos)) = self.prepare_rename_request.take() else {
+                        continue;
+                    };
+                    if asked != id {
+                        self.prepare_rename_request = Some((asked, pos));
+                        continue;
+                    }
+                    match prepared {
+                        Some(deco_lsp::PrepareRename::Range { range, placeholder }) => {
+                            let seed = placeholder.unwrap_or_else(|| {
+                                let clamped = deco_core::position::Range::new(
+                                    session.document.buffer.clamp_position(range.start),
+                                    session.document.buffer.clamp_position(range.end),
+                                );
+                                session.document.buffer.text_in_range(clamped)
+                            });
+                            self.prepared_rename_position = Some(pos);
+                            if seed.is_empty() {
+                                if let deco_editor::Outcome::Message(msg) = session.offer_rename() {
+                                    session.status = Some(msg);
+                                } else {
+                                    session.status = None;
+                                }
+                            } else {
+                                session.offer_rename_seeded(seed);
+                                session.status = None;
+                            }
+                        }
+                        Some(deco_lsp::PrepareRename::DefaultBehavior) => {
+                            self.prepared_rename_position = Some(pos);
+                            if let deco_editor::Outcome::Message(msg) = session.offer_rename() {
+                                session.status = Some(msg);
+                            } else {
+                                session.status = None;
+                            }
+                        }
+                        None => {
+                            session.status = Some("cannot rename this element".to_owned());
+                        }
+                    }
+                    changed = true;
+                }
+                Update::DocumentHighlights { id, ranges } => {
+                    if self.highlight_request.as_ref() != Some(&id) {
+                        continue;
+                    }
+                    self.highlight_request = None;
+                    session.document_highlights = ranges;
+                    changed = true;
+                }
                 Update::RequestFailed { id, method, reason } => {
+                    if self
+                        .prepare_rename_request
+                        .as_ref()
+                        .is_some_and(|(sent, _)| *sent == id)
+                    {
+                        self.prepare_rename_request = None;
+                    }
                     if self
                         .command_request
                         .as_ref()
@@ -1767,10 +1904,15 @@ impl Lsp {
                     // read in the status bar than `textDocument/hover`.
                     let short = method.rsplit('/').next().unwrap_or(&method);
                     session.status = Some(format!("{short}: {reason}"));
+                    session.append_output("lsp", &format!("{method}: {reason}"));
                     session.problems.push(format!("{method}: {reason}"));
                     changed = true;
                 }
-                Update::Ready { .. } | Update::Noted { .. } => {}
+                Update::Noted { detail } => {
+                    session.append_output("lsp", &detail);
+                    changed = true;
+                }
+                Update::Ready { .. } => {}
             }
         }
         changed
@@ -1990,7 +2132,11 @@ impl Lsp {
         self.suggest = None;
         self.completion_request = None;
         self.format_request = None;
+        self.prepare_rename_request = None;
+        self.prepared_rename_position = None;
         self.rename_request = None;
+        self.highlight_request = None;
+        self.highlighted_at = None;
         self.code_action_request = None;
         self.resolve_request = None;
         self.command_request = None;
@@ -2000,6 +2146,7 @@ impl Lsp {
     fn report(&mut self, session: &mut Session, message: String) {
         let first = message.lines().next().unwrap_or("error").to_owned();
         session.status = Some(first);
+        session.append_output("lsp", &message);
         session.problems.push(message);
     }
 }
