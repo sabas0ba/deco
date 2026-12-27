@@ -132,6 +132,45 @@ impl AutoClosingBrackets {
     }
 }
 
+/// `editor.autoClosingDelete`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoClosingDelete {
+    /// Delete the adjacent closing delimiter on backspace between an empty pair.
+    #[default]
+    Auto,
+    /// Always delete the adjacent closing delimiter on backspace between an empty pair.
+    Always,
+    /// Delete only the character to the left of the caret.
+    Never,
+}
+
+/// `editor.autoSurround`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AutoSurround {
+    /// Wrap non-empty selections with both language brackets and quotes.
+    #[default]
+    LanguageDefined,
+    /// Wrap non-empty selections with quotes only.
+    Quotes,
+    /// Wrap non-empty selections with brackets only.
+    Brackets,
+    /// Replace selections instead of wrapping them.
+    Never,
+}
+
+impl AutoSurround {
+    /// Whether typing `open` (paired with `close`) should wrap a selection.
+    pub fn allows(self, open: char, close: char) -> bool {
+        let is_quote = open == close;
+        match self {
+            Self::LanguageDefined => true,
+            Self::Quotes => is_quote,
+            Self::Brackets => !is_quote,
+            Self::Never => false,
+        }
+    }
+}
+
 /// `editor.lineNumbers`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum LineNumbers {
@@ -250,6 +289,10 @@ pub struct EditorSettings {
     pub wrapping_indent: WrappingIndent,
     /// `editor.autoClosingBrackets`.
     pub auto_closing_brackets: AutoClosingBrackets,
+    /// `editor.autoClosingDelete`.
+    pub auto_closing_delete: AutoClosingDelete,
+    /// `editor.autoSurround`.
+    pub auto_surround: AutoSurround,
     /// `editor.autoIndent`.
     pub auto_indent: AutoIndent,
     /// `editor.trimAutoWhitespace`.
@@ -367,6 +410,17 @@ impl EditorSettings {
                 Some("beforeWhitespace") => AutoClosingBrackets::BeforeWhitespace,
                 Some("never") => AutoClosingBrackets::Never,
                 _ => AutoClosingBrackets::LanguageDefined,
+            },
+            auto_closing_delete: match s.get_str("editor.autoClosingDelete", l) {
+                Some("always") => AutoClosingDelete::Always,
+                Some("never") => AutoClosingDelete::Never,
+                _ => AutoClosingDelete::Auto,
+            },
+            auto_surround: match s.get_str("editor.autoSurround", l) {
+                Some("quotes") => AutoSurround::Quotes,
+                Some("brackets") => AutoSurround::Brackets,
+                Some("never") => AutoSurround::Never,
+                _ => AutoSurround::LanguageDefined,
             },
             wrapping_indent: match s.get_str("editor.wrappingIndent", l) {
                 Some("none") => WrappingIndent::None,
