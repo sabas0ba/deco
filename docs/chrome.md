@@ -8,13 +8,19 @@
 | --- | --- |
 | `ctrl+b` | `workbench.action.toggleSidebarVisibility` |
 | `ctrl+j` | `workbench.action.togglePanel` |
+| `ctrl+shift+u` | `workbench.action.output.toggleOutput` |
 | `ctrl+k z` | `workbench.action.toggleZenMode` |
 | `ctrl+=` / `ctrl+-` / `ctrl+0` | `workbench.action.zoomIn` / `workbench.action.zoomOut` / `workbench.action.zoomReset` |
+| コマンドパレット | `workbench.output.action.clearOutput` |
 | コマンドパレット | `workbench.action.focusSideBar` / `workbench.action.focusPanel` |
 | コマンドパレット | `workbench.action.focusActiveEditorGroup` |
 | コマンドパレット | `workbench.action.closeSidebar` / `workbench.action.closePanel` |
 
-side bar には[ファイルツリー](files.md)または [Source Control ビュー](git.md)を表示し、panel には[統合ターミナル](terminal.md)または [Problems ビュー](language-servers.md#the-problems-view)を表示します。
+side bar には[ファイルツリー](files.md)または [Source Control ビュー](git.md)を表示し、panel には[統合ターミナル](terminal.md)、[Problems ビュー](language-servers.md#the-problems-view)、または **Output ビュー** (`ctrl+shift+u`) を表示します。
+
+### Output ビュー
+
+`ctrl+shift+u` (`workbench.action.output.toggleOutput`) は panel 内に Output ビューを開き、`[config]`、`[lsp]`、`[git]`、`[ext]`、`[workspace]`、`[task]` の各サブシステムの稼働・警告ログを時系列で表示します。`↑` / `↓` / `pageup` / `pagedown` / `home` / `end` またはマウスホイールで履歴をスクロールし、`workbench.output.action.clearOutput` でログを消去できます。
 
 ## レイアウト計算
 
@@ -35,7 +41,7 @@ VS Code と同様に、まず下端から panel の行数を確保し、side bar
 | コンテキストキー | 意味 |
 | --- | --- |
 | `sideBarVisible`, `panelVisible` | 該当領域が画面上に表示されている |
-| `sideBarFocus`, `panelFocus` | 該当領域がキーボードフォーカスを持っている |
+| `sideBarFocus`, `panelFocus`, `outputFocus` | 該当領域または Output ビューがキーボードフォーカスを持っている |
 | `inZenMode` | Zen Mode が有効である |
 | `editorTextFocus`, `editorFocus`, `textInputFocus` | エディタ本文がキーボードフォーカスを持っている |
 
@@ -49,4 +55,4 @@ TUI と GUI は同一の `Frame` を描画します。TUI レンダラが各領�
 
 ## 現在の制約
 
-- panel 内の Output ビュー、およびマウスドラッグによる境界線のリサイズや領域移動は未実装です。
+- マウスドラッグによる各領域の境界線リサイズおよび領域移動は未実装です。

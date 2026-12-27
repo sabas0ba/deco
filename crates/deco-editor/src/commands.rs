@@ -261,6 +261,10 @@ pub enum Outcome {
     /// The frontend should open the user's configuration file in an editor tab,
     /// seeding an empty JSON structure if the file does not exist on disk yet.
     OpenConfigFile(ConfigFileKind),
+    /// The frontend should switch the active workspace root to this directory.
+    OpenFolder(std::path::PathBuf),
+    /// The frontend should execute the selected task identifier from `tasks.json`.
+    RunTask(String),
 }
 
 /// The title of a command deco binds but has not built, if `id` is one.
@@ -339,8 +343,6 @@ impl PaletteEntry {
 ///
 /// An identifier is removed from this list when the feature is implemented.
 pub const PENDING: &[(&str, &str)] = &[
-    // Needs a live change of workspace root across file walk, search and LSP.
-    ("workbench.action.files.openFolder", "Open Folder"),
     // Remote connections are configured through CLI arguments.
     ("deco.remote.showMenu", "Remote Menu"),
 ];
@@ -544,10 +546,18 @@ pub const PALETTE: &[(&str, &str)] = &[
         "Transform to Lowercase",
     ),
     ("editor.action.duplicateSelection", "Duplicate Selection"),
+    ("editor.action.jumpToBracket", "Go to Bracket"),
+    ("editor.action.selectToBracket", "Select to Bracket"),
+    (
+        "workbench.action.output.toggleOutput",
+        "View: Toggle Output",
+    ),
+    ("workbench.output.action.clearOutput", "View: Clear Output"),
     (
         "workbench.action.files.newUntitledFile",
         "New Untitled File",
     ),
+    ("workbench.action.files.openFolder", "File: Open Folder..."),
 ];
 
 /// Everything a command may touch.
@@ -755,6 +765,14 @@ pub fn execute(ctx: &mut Context<'_>, command: &str, args: Option<&Value>) -> Ou
         }
         "editor.action.duplicateSelection" => {
             duplicate_selection(ctx);
+            Outcome::Handled
+        }
+        "editor.action.jumpToBracket" => {
+            jump_to_bracket(ctx, false);
+            Outcome::Handled
+        }
+        "editor.action.selectToBracket" => {
+            jump_to_bracket(ctx, true);
             Outcome::Handled
         }
         "workbench.action.files.save" => Outcome::Save,
@@ -1226,27 +1244,12 @@ fn previous_char(buffer: &Buffer, at: Position) -> Option<char> {
     last
 }
 
-/// `editor.autoClosingBrackets`: closes a bracket the caret has just opened, and
-/// steps over one it has already closed.
+/// `editor.autoClosingBrackets` and `editor.autoSurround`: closes a bracket
+/// the caret has just opened, steps over an existing closer, or wraps
+/// non-empty selections in a pair.
 ///
 /// `None` when this keystroke is an ordinary insertion, so the caller carries on.
-///
-/// # What it deliberately does not do
-///
-/// - **Surround a selection.** Typing `(` with text selected replaces it. Wrapping
-///   is controlled by `editor.autoSurround`, a separate setting deco does not
-///   read. Inserting a pair in place of the selection would match neither
-///   behaviour.
-/// - **Track which closers it inserted.** Typing `)` before any `)` steps over
-///   it. VS Code steps over only the closers it inserted. That requires a
-///   per-document list invalidated by every other edit, and the results differ
-///   only when both halves of a pair were typed by hand and a third closer is
-///   typed.
 fn auto_close(ctx: &mut Context<'_>, text: &str) -> Option<Outcome> {
-    let mode = ctx.document.settings.auto_closing_brackets;
-    if mode == deco_config::AutoClosingBrackets::Never {
-        return None;
-    }
     // Only a single typed character. A paste or a multi-character insertion is
     // not handled.
     let mut chars = text.chars();
@@ -1254,12 +1257,30 @@ fn auto_close(ctx: &mut Context<'_>, text: &str) -> Option<Outcome> {
     if chars.next().is_some() {
         return None;
     }
-    // A selection is replaced, so there is no caret to put a closer after.
+
+    let pairs = crate::document::bracket_pairs(ctx.document.language());
+
+    // `editor.autoSurround`: when every cursor has a non-empty selection and the
+    // typed character opens a permitted pair, wrap each selection and keep the
+    // inner text selected.
+    if ctx.view.selections.iter().all(|s| !s.is_empty()) {
+        let (_, closer) = pairs.iter().find(|(open, _)| *open == typed)?;
+        let closer = *closer;
+        if !ctx.document.settings.auto_surround.allows(typed, closer) {
+            return None;
+        }
+        return auto_surround_selections(ctx, typed, closer);
+    }
+
+    let mode = ctx.document.settings.auto_closing_brackets;
+    if mode == deco_config::AutoClosingBrackets::Never {
+        return None;
+    }
+    // Mixed empty and non-empty selections fall back to plain replacement.
     if ctx.view.selections.iter().any(|s| !s.is_empty()) {
         return None;
     }
 
-    let pairs = crate::document::bracket_pairs(ctx.document.language());
     let after = |ctx: &Context<'_>, at: Position| next_char(&ctx.document.buffer, at);
 
     // Stepping over a closer is checked first. `"` both opens and closes, and
@@ -1303,6 +1324,73 @@ fn auto_close(ctx: &mut Context<'_>, text: &str) -> Option<Outcome> {
         let at = s.active;
         s.moved_to(Position::new(at.line, at.character.saturating_sub(1)))
     });
+    Some(Outcome::Handled)
+}
+
+/// Wraps every non-empty selection in `open`..`close`, keeping the inner text selected.
+fn auto_surround_selections(ctx: &mut Context<'_>, open: char, close: char) -> Option<Outcome> {
+    let before = ctx.view.selections.clone();
+    let primary = before.primary_index();
+    let buffer = &ctx.document.buffer;
+
+    let mut entries: Vec<(usize, usize, String, bool)> = before
+        .iter()
+        .map(|s| {
+            let range = buffer.clamp_range(s.range());
+            let inner = buffer.text_in_range(range);
+            (
+                buffer.position_to_char(range.start),
+                buffer.position_to_char(range.end),
+                format!("{open}{inner}{close}"),
+                s.is_reversed(),
+            )
+        })
+        .collect();
+    entries.sort_by_key(|(start, end, _, _)| (*start, *end));
+
+    let changes: Vec<Change> = entries
+        .iter()
+        .map(|(start, end, wrapped, _)| {
+            Change::replace(
+                Range::new(
+                    buffer.char_to_position(*start),
+                    buffer.char_to_position(*end),
+                ),
+                wrapped.clone(),
+            )
+        })
+        .collect();
+    let transaction = Transaction::new(changes).ok()?;
+    let inverse = ctx.document.apply(&transaction);
+
+    let open_chars = open.len_utf8().min(1);
+    let close_chars = close.len_utf8().min(1);
+    let mut wrapped_selections = Vec::with_capacity(entries.len());
+    let mut delta: isize = 0;
+    for (start, end, wrapped, reversed) in &entries {
+        let inserted = wrapped.chars().count();
+        let new_start = (*start as isize + delta) as usize;
+        let inner_start = ctx.document.buffer.char_to_position(new_start + open_chars);
+        let inner_end = ctx
+            .document
+            .buffer
+            .char_to_position(new_start + inserted.saturating_sub(close_chars));
+        let sel = if *reversed {
+            Selection::new(inner_end, inner_start)
+        } else {
+            Selection::new(inner_start, inner_end)
+        };
+        wrapped_selections.push(sel);
+        delta += inserted as isize - (*end - *start) as isize;
+    }
+
+    ctx.document.auto_whitespace.clear();
+    let after = SelectionSet::from_vec(wrapped_selections, primary);
+    ctx.view.selections = after.clone();
+    ctx.document
+        .history
+        .record(inverse, EditKind::Insert, before, after, ctx.now_ms);
+    ctx.document.dirty = true;
     Some(Outcome::Handled)
 }
 
@@ -1391,6 +1479,32 @@ fn change_indent(ctx: &mut Context<'_>, add: bool) {
 
 /// Backspace and Delete, optionally by word.
 fn delete_directional(ctx: &mut Context<'_>, backwards: bool, by_word: bool) {
+    let pairs = crate::document::bracket_pairs(ctx.document.language());
+    let delete_pair = backwards
+        && !by_word
+        && ctx.document.settings.auto_closing_delete != deco_config::AutoClosingDelete::Never
+        && ctx.view.selections.iter().all(|s| {
+            s.is_empty() && {
+                let at = ctx.document.buffer.clamp_position(s.active);
+                matches!(
+                    (
+                        previous_char(&ctx.document.buffer, at),
+                        next_char(&ctx.document.buffer, at),
+                    ),
+                    (Some(open), Some(close)) if pairs.iter().any(|(o, c)| *o == open && *c == close)
+                )
+            }
+        });
+    if delete_pair {
+        edit_at_selections(ctx, EditKind::Delete, |buffer, selection| {
+            let caret = buffer.clamp_position(selection.active);
+            let left = movement::grapheme_left(buffer, caret);
+            let right = movement::grapheme_right(buffer, caret);
+            (left != right).then(|| (Range::new(left, right), String::new()))
+        });
+        return;
+    }
+
     let separators = ctx.document.settings.word_separators.clone();
     let indent_unit = ctx.document.indent_unit();
     let insert_spaces = ctx.document.settings.insert_spaces;
@@ -2332,6 +2446,193 @@ fn transform_case(ctx: &mut Context<'_>, upper: bool) {
     ctx.document.dirty = true;
 }
 
+const STRUCTURAL_BRACKETS: &[(char, char)] = &[('(', ')'), ('[', ']'), ('{', '}')];
+const MAX_BRACKET_SCAN_LINES: u32 = 20_000;
+
+/// Moves each cursor to its matching structural bracket (`jumpToBracket`), or
+/// selects the inclusive region between matching brackets (`selectToBracket`).
+fn jump_to_bracket(ctx: &mut Context<'_>, select: bool) {
+    let document = &ctx.document;
+    let primary = ctx.view.selections.primary_index();
+    let updated: Vec<Selection> = ctx
+        .view
+        .selections
+        .iter()
+        .map(|sel| {
+            let caret = document.buffer.clamp_position(sel.active);
+            match resolve_bracket_target(document, caret, select) {
+                Some(next) => next,
+                None => *sel,
+            }
+        })
+        .collect();
+    ctx.view.selections = SelectionSet::from_vec(updated, primary);
+    ctx.document.history.break_group();
+}
+
+fn resolve_bracket_target(document: &Document, caret: Position, select: bool) -> Option<Selection> {
+    let on_line = structural_brackets_on_line(document, caret.line);
+    let adjacent = on_line
+        .iter()
+        .copied()
+        .find(|(col, _)| *col == caret.character)
+        .or_else(|| {
+            caret
+                .character
+                .checked_sub(1)
+                .and_then(|prev| on_line.iter().copied().find(|(col, _)| *col == prev))
+        });
+
+    if let Some((col, ch)) = adjacent {
+        let origin = Position::new(caret.line, col);
+        let matched = if let Some(&(open, close)) =
+            STRUCTURAL_BRACKETS.iter().find(|(o, _)| *o == ch)
+        {
+            scan_bracket_forward(document, origin, open, close)?
+        } else if let Some(&(open, close)) = STRUCTURAL_BRACKETS.iter().find(|(_, c)| *c == ch) {
+            scan_bracket_backward(document, origin, open, close)?
+        } else {
+            return None;
+        };
+        return Some(if select {
+            let lo = origin.min(matched);
+            let hi = origin.max(matched);
+            Selection::new(lo, Position::new(hi.line, hi.character + 1))
+        } else {
+            Selection::caret(matched)
+        });
+    }
+
+    // Caret is inside a block rather than adjacent to a bracket: find the
+    // nearest enclosing unmatched opening bracket.
+    let (open_pos, open_ch, close_ch) = find_enclosing_opener(document, caret)?;
+    if select {
+        let close_pos = scan_bracket_forward(document, open_pos, open_ch, close_ch)?;
+        Some(Selection::new(
+            open_pos,
+            Position::new(close_pos.line, close_pos.character + 1),
+        ))
+    } else {
+        Some(Selection::caret(open_pos))
+    }
+}
+
+fn structural_brackets_on_line(document: &Document, line: u32) -> Vec<(u32, char)> {
+    let text = line_text(&document.buffer, line);
+    if !text.contains(['(', ')', '[', ']', '{', '}']) {
+        return Vec::new();
+    }
+    let spans = document.syntax.spans(&document.buffer, line as usize);
+    let mut out = Vec::new();
+    let mut col = 0u32;
+    for ch in text.chars() {
+        if matches!(ch, '(' | ')' | '[' | ']' | '{' | '}') {
+            let ignored = spans.iter().any(|span| {
+                col >= span.start
+                    && col < span.end
+                    && (span.scope.starts_with("string") || span.scope.starts_with("comment"))
+            });
+            if !ignored {
+                out.push((col, ch));
+            }
+        }
+        col += ch.len_utf16() as u32;
+    }
+    out
+}
+
+fn scan_bracket_forward(
+    document: &Document,
+    origin: Position,
+    open: char,
+    close: char,
+) -> Option<Position> {
+    let last_line = ((document.buffer.line_count() - 1) as u32)
+        .min(origin.line.saturating_add(MAX_BRACKET_SCAN_LINES));
+    let mut depth = 1usize;
+    for line in origin.line..=last_line {
+        for (col, ch) in structural_brackets_on_line(document, line) {
+            if line == origin.line && col <= origin.character {
+                continue;
+            }
+            if ch == open {
+                depth += 1;
+            } else if ch == close {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(Position::new(line, col));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_bracket_backward(
+    document: &Document,
+    origin: Position,
+    open: char,
+    close: char,
+) -> Option<Position> {
+    let first_line = origin.line.saturating_sub(MAX_BRACKET_SCAN_LINES);
+    let mut depth = 1usize;
+    let mut line = origin.line;
+    loop {
+        for (col, ch) in structural_brackets_on_line(document, line)
+            .into_iter()
+            .rev()
+        {
+            if line == origin.line && col >= origin.character {
+                continue;
+            }
+            if ch == close {
+                depth += 1;
+            } else if ch == open {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(Position::new(line, col));
+                }
+            }
+        }
+        if line == first_line {
+            break;
+        }
+        line -= 1;
+    }
+    None
+}
+
+fn find_enclosing_opener(document: &Document, caret: Position) -> Option<(Position, char, char)> {
+    let first_line = caret.line.saturating_sub(MAX_BRACKET_SCAN_LINES);
+    let mut closers: Vec<char> = Vec::new();
+    let mut line = caret.line;
+    loop {
+        for (col, ch) in structural_brackets_on_line(document, line)
+            .into_iter()
+            .rev()
+        {
+            if line == caret.line && col >= caret.character {
+                continue;
+            }
+            if STRUCTURAL_BRACKETS.iter().any(|(_, c)| *c == ch) {
+                closers.push(ch);
+            } else if let Some(&(open, close)) = STRUCTURAL_BRACKETS.iter().find(|(o, _)| *o == ch)
+            {
+                if closers.last() == Some(&close) {
+                    closers.pop();
+                } else {
+                    return Some((Position::new(line, col), open, close));
+                }
+            }
+        }
+        if line == first_line {
+            break;
+        }
+        line -= 1;
+    }
+    None
+}
+
 /// Duplicates each non-empty selection immediately after itself, or duplicates
 /// the current line below when every selection is a caret.
 fn duplicate_selection(ctx: &mut Context<'_>) {
@@ -2816,13 +3117,15 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_is_replaced_rather_than_surrounded() {
-        // Wrapping is controlled by `editor.autoSurround`, which deco does not
-        // read. Inserting a pair in place of the selection would match neither
-        // behaviour.
+    fn a_selection_is_surrounded_by_default_and_replaced_when_never() {
         let mut h = Harness::new("hello world\n").selecting((0, 0), (0, 5));
         h.type_text("(");
-        assert_eq!(h.text(), "( world\n");
+        assert_eq!(h.text(), "(hello) world\n");
+
+        let mut replace = Harness::new("hello world\n").selecting((0, 0), (0, 5));
+        replace.document.settings.auto_surround = deco_config::AutoSurround::Never;
+        replace.type_text("(");
+        assert_eq!(replace.text(), "( world\n");
     }
 
     #[test]
@@ -3926,5 +4229,48 @@ mod tests {
             SelectionSet::single(Selection::new(Position::new(0, 0), Position::new(0, 5)));
         h.run("editor.action.duplicateSelection");
         assert_eq!(h.text(), "gammagamma\nbeta alpha\n");
+    }
+
+    #[test]
+    fn auto_surround_and_auto_closing_delete_wrap_and_remove_pairs() {
+        let mut h = Harness::new("hello\n").selecting((0, 0), (0, 5));
+        h.type_text("(");
+        assert_eq!(h.text(), "(hello)\n");
+        assert_eq!(spans(&h), vec![((0, 1), (0, 6))]);
+
+        h.type_text("\"");
+        assert_eq!(h.text(), "(\"hello\")\n");
+        assert_eq!(spans(&h), vec![((0, 2), (0, 7))]);
+
+        // Test autoClosingDelete between an empty pair.
+        let mut empty = Harness::new("").at(0, 0);
+        empty.type_text("(");
+        assert_eq!(empty.text(), "()");
+        empty.run("deleteLeft");
+        assert_eq!(empty.text(), "");
+    }
+
+    #[test]
+    fn jump_and_select_to_bracket_ignore_strings_and_comments() {
+        let mut h = Harness::with_language(
+            "fn f() {\n    let s = \"}\"; // }\n    let x = (1 + 2);\n}\n",
+            "rs",
+        )
+        .at(0, 7);
+        let pos = |h: &Harness| {
+            let p = h.view.selections.primary().active;
+            (p.line, p.character)
+        };
+        h.run("editor.action.jumpToBracket");
+        assert_eq!(pos(&h), (3, 0));
+        h.run("editor.action.jumpToBracket");
+        assert_eq!(pos(&h), (0, 7));
+
+        // From inside the nested `(1 + 2)`, jumpToBracket finds `(` and selectToBracket selects `(1 + 2)`.
+        h.view.selections = SelectionSet::caret(Position::new(2, 15));
+        h.run("editor.action.jumpToBracket");
+        assert_eq!(pos(&h), (2, 12));
+        h.run("editor.action.selectToBracket");
+        assert_eq!(spans(&h), vec![((2, 12), (2, 19))]);
     }
 }

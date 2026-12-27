@@ -142,6 +142,8 @@ pub struct ServerCapabilities {
     pub completion: Option<CompletionOptions>,
     /// `textDocument/rename`, and whether `prepareRename` is available.
     pub rename: Option<RenameOptions>,
+    /// `textDocument/documentHighlight`.
+    pub document_highlight: bool,
     /// `textDocument/formatting`.
     pub formatting: bool,
     /// `textDocument/documentSymbol`.
@@ -253,6 +255,7 @@ impl ServerCapabilities {
                         .unwrap_or(false),
                 }),
             rename: read_rename(value.get("renameProvider")),
+            document_highlight: is_provider(value.get("documentHighlightProvider")),
             formatting: is_provider(value.get("documentFormattingProvider")),
             document_symbol: is_provider(value.get("documentSymbolProvider")),
             semantic_tokens: read_semantic_tokens(value.get("semanticTokensProvider")),
@@ -441,6 +444,7 @@ pub fn client_capabilities() -> serde_json::Value {
             },
             "definition": { "dynamicRegistration": false },
             "references": { "dynamicRegistration": false },
+            "documentHighlight": { "dynamicRegistration": false },
             "formatting": { "dynamicRegistration": false },
             "rangeFormatting": { "dynamicRegistration": false },
             "documentSymbol": {
@@ -448,8 +452,11 @@ pub fn client_capabilities() -> serde_json::Value {
                 // Both result shapes are read; the tree keeps the nesting.
                 "hierarchicalDocumentSymbolSupport": true,
             },
-            // deco does not send `textDocument/prepareRename`.
-            "rename": { "dynamicRegistration": false, "prepareSupport": false },
+            "rename": {
+                "dynamicRegistration": false,
+                "prepareSupport": true,
+                "prepareSupportDefaultBehavior": 1,
+            },
             "codeAction": {
                 "dynamicRegistration": false,
                 // Without this a server may send only `Command[]`, which
@@ -803,8 +810,8 @@ mod tests {
         );
         assert_eq!(
             caps["textDocument"]["rename"]["prepareSupport"],
-            json!(false),
-            "deco does not send textDocument/prepareRename"
+            json!(true),
+            "deco validates rename positions with textDocument/prepareRename"
         );
         assert!(
             caps["textDocument"]["semanticTokens"]["requests"]
@@ -823,6 +830,7 @@ mod tests {
             "completion",
             "definition",
             "references",
+            "documentHighlight",
             "formatting",
             "rangeFormatting",
             "documentSymbol",

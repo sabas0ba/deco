@@ -619,6 +619,16 @@ impl Hosts {
         Self::new(Catalogue::default())
     }
 
+    /// Replaces the workspace directories granted to extensions, stopping any hosts
+    /// rooted in the previous workspace so new activations bind the new root.
+    pub fn set_workspace_roots(&mut self, workspace_roots: Vec<PathBuf>) {
+        for (_, mut running) in std::mem::take(&mut self.running) {
+            running.host.shutdown();
+        }
+        self.asking = None;
+        self.workspace_roots = workspace_roots;
+    }
+
     /// What is installed.
     pub fn catalogue(&self) -> &Catalogue {
         &self.catalogue
@@ -1281,6 +1291,7 @@ impl Hosts {
     /// Records the output of one poll, and drops the host if it has exited.
     fn finish(&mut self, id: &str, dead: bool, said: Said, session: &mut Session) {
         for note in said.notes {
+            session.append_output("ext", &note);
             self.note(&note);
         }
         if let Some(last) = said.statuses.last() {

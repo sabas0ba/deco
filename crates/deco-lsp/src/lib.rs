@@ -64,8 +64,8 @@ pub use diagnostics::{Diagnostic, DiagnosticStore, Severity};
 pub use jsonrpc::{Message, Notification, Request, RequestId, Response};
 pub use process::{Consent, ServerProcess, SpawnError};
 pub use requests::{
-    CodeAction, DocumentEdits, FormattingOptions, Hover, Location, TextEdit, WorkspaceEdit,
-    WorkspaceEditError,
+    CodeAction, DocumentEdits, FormattingOptions, Hover, Location, PrepareRename, TextEdit,
+    WorkspaceEdit, WorkspaceEditError,
 };
 pub use server::{ServerConfig, ServerRegistry, Trust};
 pub use settings::{ENABLED_KEY, SERVERS_KEY};

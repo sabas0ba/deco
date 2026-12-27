@@ -24,6 +24,7 @@ pub mod mouse;
 pub mod render;
 pub mod scm;
 pub mod suggest;
+pub mod tasks;
 pub mod terminal;
 pub mod text_file;
 pub mod themes;

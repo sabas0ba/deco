@@ -24,6 +24,7 @@
 
 - **`file:line[:column]` ジャンプ**: `main.rs:42` や `src/main.rs:42:5` のように入力すると、`:42:5` を除いたファイル名で候補を絞り込み、開いた直後に指定した 1 始まりの行・列へカーソルを移動します。
 - **アクティブファイル内の `:line[:column]` ジャンプ**: 先頭をコロンにして `:42` や `:42:5` と入力して `enter` を押すと、`ctrl+g` と同様に現在のファイル内の指定行・列へ即座に移動します。
+- **先頭 `>` / `@` によるモード遷移**: Quick Open 内で先頭に `>` を入力するとそのままコマンドパレットへ遷移し、`@` を入力すると現在のドキュメントのシンボル一覧 (`workbench.action.gotoSymbol`) へ遷移します（LSP のシンボル応答到着前に入力した絞り込み文字列もそのまま維持されます）。
 - **最近表示したファイルの優先表示**: 同一セッション内で画面に表示した履歴（最大 64 件）を記憶し、一致スコアが同点の候補では直近に開いていたファイルを上位に並べます。
 - **除外規則と走査上限**: `files.exclude` の glob 設定および `.git`、`node_modules`、`target`、`dist`、`build`、`.venv`、`__pycache__` などの生成物ディレクトリを除外します。最大 10,000 ファイルまたは深さ 24 階層で走査を打ち切り、上限に達した場合は status bar で通知します。
 
@@ -44,9 +45,20 @@
 
 ![ドキュメント内のシンボルを絞り込んでジャンプする動作](img/go-to-symbol.svg)
 
-## パス指定オープン (`ctrl+o`)
+## パス指定オープン (`ctrl+o`) とフォルダ切り替え (`ctrl+k ctrl+o`)
 
-`ctrl+o` (`workbench.action.files.openFile`) は現在のファイルの親ディレクトリを初期入力（非選択状態）としてパス入力プロンプトを開きます。`~` 展開と workspace 相対パス解決に対応しており、workspace 外のファイルを開く用途に使用します。
+- **ファイルを開く (`ctrl+o` / `workbench.action.files.openFile`)**: 現在のファイルの親ディレクトリを初期入力（非選択状態）としてパス入力プロンプトを開きます。`~` 展開と workspace 相対パス解決に対応しており、workspace 外のファイルを開く用途に使用します。
+- **フォルダを開く (`ctrl+k ctrl+o` / `workbench.action.files.openFolder`)**: ローカルセッション上で作業対象の workspace ルートディレクトリを動的に切り替えます。切り替え先の `.deco/settings.json` / `.vscode/settings.json` および workspace スニペット (`*.code-snippets`) を再読み込みし、[ファイルツリー](files.md)、Quick Open、全文検索、拡張機能ホストの workspace 境界、LSP サーバ、Git ステータスを新しいルートで再初期化します。
+
+## タスク実行 (`ctrl+shift+b`)
+
+workspace 内の `.deco/tasks.json`（優先）または `.vscode/tasks.json` に定義されたタスクを[統合ターミナル](terminal.md#タスクランナー連携-tasksjson)上で実行します。
+
+| キー | コマンド | 動作 |
+| --- | --- | --- |
+| `ctrl+shift+b` | `workbench.action.tasks.build` | 既定の `build` タスクを実行（複数候補時はピッカー表示） |
+| コマンドパレット | `workbench.action.tasks.test` | 既定の `test` タスクを実行（複数候補時はピッカー表示） |
+| コマンドパレット | `workbench.action.tasks.runTask` | 全定義タスクを一覧表示して選択実行 |
 
 ## Workspace 全文検索 (`ctrl+shift+f`)
 
@@ -72,8 +84,8 @@
 
 ## 未実装コマンドの明示通知
 
-既定キーマップに割り当てられたすべてのコマンドは、動作するか、未実装である理由を status bar に明示するかのいずれかとなるよう全件テストで保証しています。たとえば未実装の `workbench.action.files.openFolder` (`ctrl+k ctrl+o`) は無反応になるのではなく `Open Folder is not implemented yet` と表示し、`keybindings.json` のタイプミスによる未知のコマンド名は `there is no command ...` として区別して報告します。
+既定キーマップに割り当てられたすべてのコマンドは、動作するか、未実装である理由を status bar に明示するかのいずれかとなるよう全件テストで保証しています。たとえば未実装の `deco.remote.showMenu` は無反応になるのではなく `Remote menu is not implemented yet` と表示し、`keybindings.json` のタイプミスによる未知のコマンド名は `there is no command ...` として区別して報告します。
 
 ## 現在の制約
 
-- Quick Open 内での `@` 入力によるシンボル一覧モードへの動的切り替え（シンボル移動は `ctrl+shift+o` を使用）、および永続的な検索結果サイドパネルは未実装です。
+- `ctrl+shift+f` の全文検索結果はピッカー一覧として表示され、永続的な検索結果サイドパネルは未実装です。

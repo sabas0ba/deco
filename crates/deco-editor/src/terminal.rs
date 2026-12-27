@@ -48,6 +48,11 @@ pub const SKIP_SHELL: &[&str] = &[
     "workbench.view.explorer",
     "workbench.view.scm",
     "workbench.actions.view.problems",
+    "workbench.action.output.toggleOutput",
+    "workbench.action.files.openFolder",
+    "workbench.action.tasks.build",
+    "workbench.action.tasks.test",
+    "workbench.action.tasks.runTask",
 ];
 
 /// One of the terminals in the panel.
@@ -55,6 +60,8 @@ pub const SKIP_SHELL: &[&str] = &[
 pub struct TerminalPanel {
     /// The number the frontend knows its process by, unique in the session.
     id: u32,
+    /// Optional short label shown on its tab when multiple terminals are open.
+    title: Option<String>,
     terminal: Terminal,
     /// How many lines the view is scrolled back into the history.
     back: usize,
@@ -72,6 +79,7 @@ impl TerminalPanel {
     pub fn new(id: u32, cols: usize, rows: usize, scrollback: usize) -> Self {
         Self {
             id,
+            title: None,
             terminal: Terminal::new(cols, rows, scrollback.min(MAX_SCROLLBACK)),
             back: 0,
             exited: None,
@@ -83,6 +91,16 @@ impl TerminalPanel {
     /// The number the frontend knows this terminal's process by.
     pub fn id(&self) -> u32 {
         self.id
+    }
+
+    /// Optional short label for this terminal's tab.
+    pub fn title(&self) -> Option<&str> {
+        self.title.as_deref()
+    }
+
+    /// Sets or clears the short label shown on this terminal's tab.
+    pub fn set_title(&mut self, title: Option<String>) {
+        self.title = title;
     }
 
     /// What the terminal shows.

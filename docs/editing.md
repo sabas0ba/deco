@@ -119,7 +119,11 @@ TUI フロントエンドでは、`ctrl+c` および `ctrl+x` 実行時に内部
 - **Markdown・HTML・XML**: 英文中のアポストロフィ入力を妨げないよう `'` の自動閉じを行いません。
 - **TypeScript・JavaScript**: テンプレートリテラル用のバッククォート `` ` `` を追加で補完します。
 
-選択範囲を括弧で囲む `editor.autoSurround`、および Backspace で対を同時削除する `editor.autoClosingDelete` は未実装です。
+### 選択範囲の自動囲み・対削除・対応括弧ジャンプ
+
+- **`editor.autoSurround`**: テキストを選択した状態で開き括弧または引用符を入力すると、選択範囲を置換せず対応する記号対で囲みます。設定値は `"languageDefined"`（既定：括弧と引用符の双方）、`"quotes"`（引用符のみ）、`"brackets"`（括弧のみ）、`"never"`（囲まず通常の置換入力）に対応しています。
+- **`editor.autoClosingDelete`**: 開き記号と閉じ記号が隣接した空の対（`(|)` や `"|"`）の中で `backspace` を押した際、閉じ記号も同時に削除します。設定値は `"auto"` / `"always"`（既定は `"auto"` で対を同時削除）および `"never"`（開き記号のみ削除）に対応しています。
+- **対応括弧への移動と選択**: `ctrl+shift+\` (`editor.action.jumpToBracket`) はカーソル直下・直前の括弧に対応する括弧（またはカーソルを囲む最も内側の括弧対）へジャンプします。`editor.action.selectToBracket` は対応する括弧対の両端を含む範囲を選択します。いずれも文字列リテラルやコメント内部の括弧記号をスキップして対応関係を解決します。
 
 ## マルチカーソル
 
@@ -127,12 +131,13 @@ TUI フロントエンドでは、`ctrl+c` および `ctrl+x` 実行時に内部
 
 ![単語選択と次の一致箇所へのカーソル追加・同時入力](img/multi-cursor.svg)
 
-| キー | コマンド | 動作 |
+| キー / 操作 | コマンド | 動作 |
 | --- | --- | --- |
 | `ctrl+d` | `editor.action.addSelectionToNextFindMatch` | 単語選択後、次の一致箇所にカーソルを追加 |
 | `ctrl+shift+l` | `editor.action.selectHighlights` | すべての一致箇所に一括でカーソルを配置 |
 | `ctrl+k ctrl+d` | `editor.action.moveSelectionToNextFindMatch` | 現在の一致箇所をスキップして次へ移動 |
 | `ctrl+alt+up` / `ctrl+alt+down` | `editor.action.insertCursorAbove` / `editor.action.insertCursorBelow` | 上下の行にカーソルを追加 |
+| `alt+click` | — | クリック位置にカーソルを追加（既存カーソル位置なら解除） |
 | `escape` | `removeSecondaryCursors` | 単一カーソルに戻す |
 
 ## 折り返し表示 (Word Wrap)

@@ -133,6 +133,7 @@ pub const DEFAULT_KEYBINDINGS_JSONC: &str = r#"[
     { "key": "ctrl+shift+p", "mac": "cmd+shift+p", "command": "workbench.action.showCommands" },
     { "key": "f1",           "command": "workbench.action.showCommands" },
     { "key": "ctrl+g",       "command": "workbench.action.gotoLine" },
+    { "key": "ctrl+shift+\\", "mac": "cmd+shift+\\", "command": "editor.action.jumpToBracket", "when": "editorTextFocus" },
     { "key": "ctrl+k ctrl+i", "mac": "cmd+k cmd+i", "command": "editor.action.showHover", "when": "editorTextFocus" },
     { "key": "f12",          "command": "editor.action.revealDefinition", "when": "editorHasDefinitionProvider && editorTextFocus" },
     { "key": "shift+f12",    "command": "editor.action.goToReferences",   "when": "editorHasReferenceProvider && editorTextFocus" },
@@ -175,6 +176,14 @@ pub const DEFAULT_KEYBINDINGS_JSONC: &str = r#"[
     { "key": "end",          "command": "list.focusLast",   "when": "problemFocus" },
     { "key": "enter",        "command": "list.select",      "when": "problemFocus" },
     { "key": "escape",       "command": "workbench.action.focusActiveEditorGroup", "when": "problemFocus" },
+    // Scrolling keys in the output view.
+    { "key": "down",         "command": "list.focusDown",   "when": "outputFocus" },
+    { "key": "up",           "command": "list.focusUp",     "when": "outputFocus" },
+    { "key": "pageup",       "command": "cursorPageUp",     "when": "outputFocus" },
+    { "key": "pagedown",     "command": "cursorPageDown",   "when": "outputFocus" },
+    { "key": "home",         "command": "list.focusFirst",  "when": "outputFocus" },
+    { "key": "end",          "command": "list.focusLast",   "when": "outputFocus" },
+    { "key": "escape",       "command": "workbench.action.focusActiveEditorGroup", "when": "outputFocus" },
     // Changing the files themselves. VS Code's identifiers, and its keys — `F2`
     // and `delete` mean something else in the text, which is why both are gated.
     { "key": "f2",           "command": "renameFile",           "when": "filesExplorerFocus" },
@@ -238,6 +247,8 @@ pub const DEFAULT_KEYBINDINGS_JSONC: &str = r#"[
     { "key": "ctrl+`",       "command": "workbench.action.terminal.toggleTerminal" },
     { "key": "ctrl+k enter", "mac": "cmd+k enter", "command": "workbench.action.keepEditor" },
     { "key": "ctrl+shift+m", "mac": "cmd+shift+m", "command": "workbench.actions.view.problems" },
+    { "key": "ctrl+shift+u", "mac": "cmd+shift+u", "command": "workbench.action.output.toggleOutput" },
+    { "key": "ctrl+shift+b", "mac": "cmd+shift+b", "command": "workbench.action.tasks.build" },
 
     // ---- Terminal -------------------------------------------------------
     // Only these keys and the rest of `SKIP_SHELL` in deco-editor stay with

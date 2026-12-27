@@ -715,3 +715,68 @@ fn a_server_that_asks_for_ranges_gets_them_and_keeps_the_same_text() {
         server_copy(editor).is_some_and(|(ranges, text)| ranges > 0 && text == editor.text())
     });
 }
+
+#[test]
+fn prepare_rename_refuses_non_renameable_positions_and_seeds_valid_ones() {
+    let scenario = rename_project("lsp-prepare-rename", "prepare-rename");
+    let mut editor = started(&scenario);
+
+    // Line 1 (`fn main() {`) is refused by `prepareRename` with `null`.
+    editor.press("ctrl+home");
+    editor.press("f2");
+    editor.settle_until("prepareRename refusal", |editor| {
+        editor
+            .status()
+            .is_some_and(|s| s.contains("cannot rename this element"))
+    });
+    assert!(
+        editor.session().prompt.is_none(),
+        "no rename prompt should open when prepareRename declines"
+    );
+
+    // Line 2 (`    greet("world");`) is accepted and seeds `"greet"` into the rename prompt.
+    on_the_symbol(&mut editor);
+    editor.press("f2");
+    editor.settle_until("prepareRename prompt", |editor| {
+        editor.session().prompt.is_some()
+    });
+    editor.type_text("salute");
+    editor.press("enter");
+    editor.settle_until("the rename to land", |editor| {
+        editor
+            .status()
+            .is_some_and(|line| line.starts_with("Renamed"))
+    });
+    assert_eq!(
+        editor.text(),
+        "fn main() {\n    salute(\"world\");\n}\n\nfn salute(who: &str) {}\n"
+    );
+}
+
+#[test]
+fn quick_open_at_transitions_to_document_symbols_and_document_highlight_marks_occurrences() {
+    let scenario = project("lsp-at-and-highlight", "full");
+    let mut editor = started(&scenario);
+
+    // Moving onto `greet` triggers `textDocument/documentHighlight` and records both occurrences.
+    on_the_symbol(&mut editor);
+    editor.settle_until("document highlights to arrive", |editor| {
+        editor.session().document_highlights.len() == 2
+    });
+    editor.screen().assert_fits();
+
+    // Opening Quick Open (`ctrl+p`) and typing `@greet` transitions to Document Symbols,
+    // preserves `"greet"` across the async LSP response, and jumps to `fn greet` on Enter.
+    editor.press("ctrl+home");
+    editor.press("ctrl+p");
+    editor.type_text("@greet");
+    editor.settle_until("document symbols to populate", |editor| {
+        editor
+            .session()
+            .prompt
+            .as_ref()
+            .is_some_and(|p| !p.visible().is_empty())
+    });
+    editor.press("enter");
+    editor.screen().assert_status("Ln 2, Col 4");
+}

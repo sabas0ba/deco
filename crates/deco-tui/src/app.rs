@@ -195,6 +195,7 @@ fn start_terminal(
                         id,
                         pty: Backend::Remote(pty),
                         quiet_since: None,
+                        task: None,
                     });
                     session.terminal_started(id, cols, rows);
                 }
@@ -219,6 +220,7 @@ fn start_terminal(
                 id,
                 pty: Backend::Here(pty),
                 quiet_since: None,
+                task: None,
             });
             session.terminal_started(id, cols, rows);
         }
@@ -232,10 +234,14 @@ fn start_terminal(
 /// Moves bytes between every shell and the session: their output into their
 /// screens, and keys and status replies to them. Returns whether a screen
 /// changed.
-fn pump_terminal(terminals: &mut Vec<Shell>, session: &mut Session) -> bool {
+fn pump_terminal(
+    terminals: &mut Vec<Shell>,
+    last_task_files: &mut Vec<PathBuf>,
+    session: &mut Session,
+) -> bool {
     let mut changed = false;
     terminals.retain_mut(|shell| {
-        let (screen_changed, running) = pump_shell(shell, session);
+        let (screen_changed, running) = pump_shell(shell, last_task_files, session);
         changed |= screen_changed;
         running
     });
@@ -244,11 +250,18 @@ fn pump_terminal(terminals: &mut Vec<Shell>, session: &mut Session) -> bool {
 
 /// [`pump_terminal`] for one shell. Returns whether its screen changed and
 /// whether it is still running.
-fn pump_shell(shell: &mut Shell, session: &mut Session) -> (bool, bool) {
+fn pump_shell(
+    shell: &mut Shell,
+    last_task_files: &mut Vec<PathBuf>,
+    session: &mut Session,
+) -> (bool, bool) {
     let mut changed = false;
     let output = shell.pty.read();
     if !output.bytes.is_empty() {
         session.terminal_output(shell.id, &output.bytes);
+        if let Some(task) = shell.task.as_mut() {
+            task.feed(&output.bytes, session);
+        }
         changed = true;
     }
     let input = session.take_terminal_input(shell.id);
@@ -280,6 +293,13 @@ fn pump_shell(shell: &mut Shell, session: &mut Session) -> (bool, bool) {
             std::thread::sleep(Duration::from_millis(5));
             code = shell.pty.exit_code();
         }
+        if let Some(mut task) = shell.task.take() {
+            for path in task.finish(code, session) {
+                if !last_task_files.contains(&path) {
+                    last_task_files.push(path);
+                }
+            }
+        }
         session.terminal_exited(shell.id, code);
         return (true, false);
     }
@@ -296,6 +316,8 @@ struct Shell {
     id: u32,
     pty: Backend,
     quiet_since: Option<Instant>,
+    /// Optional task problem-matcher observer when this PTY executes a workspace task.
+    task: Option<crate::tasks::RunningTask>,
 }
 
 /// A pseudo-terminal here or on the remote machine, driven the same way.
@@ -673,6 +695,11 @@ pub struct Driver {
     clipboard: crate::clipboard::Pending,
     /// The shells running in the panel's terminals.
     terminals: Vec<Shell>,
+    /// Files for which the most recent task published diagnostics, cleared before
+    /// the next task with problem matchers starts.
+    last_task_files: Vec<PathBuf>,
+    /// Tasks currently loaded for the active task picker, indexed by entry ID.
+    offered_tasks: Vec<crate::tasks::TaskConfig>,
     /// Which machine a terminal's shell runs on.
     terminal_at: TerminalAt,
     /// When the file tree's shown directories were last read again.
@@ -831,6 +858,8 @@ impl Driver {
             disk,
             clipboard,
             terminals: Vec::new(),
+            last_task_files: Vec::new(),
+            offered_tasks: Vec::new(),
             terminal_at: if is_remote {
                 TerminalAt::Remote(remote_terminal)
             } else {
@@ -924,7 +953,7 @@ impl Driver {
             }
             *dirty = true;
         }
-        *dirty |= pump_terminal(&mut self.terminals, session);
+        *dirty |= pump_terminal(&mut self.terminals, &mut self.last_task_files, session);
     }
 
     /// How long the event loop waits for a key before polling again.
@@ -1089,6 +1118,7 @@ impl Driver {
                 let click = Click {
                     count,
                     extend: event.shift,
+                    alt: event.alt,
                 };
                 self.held = Held::Nothing;
                 match under {
@@ -1121,6 +1151,9 @@ impl Driver {
                         }
                         self.held = Held::Terminal { top, left };
                         self.act(session, now_ms, None, false, |s| s.press_terminal(row, col))
+                    }
+                    Hit::TerminalTab { index } => {
+                        self.act(session, now_ms, None, false, |s| s.select_terminal(index))
                     }
                     Hit::Panel => self.act(session, now_ms, None, false, Session::click_panel),
                     Hit::Prompt { row } => self.act(session, now_ms, None, false, |s| {
@@ -1206,6 +1239,9 @@ impl Driver {
                     Hit::Panel if session.panel_view() == deco_editor::PanelView::Problems => {
                         session.scroll_problems(rows);
                     }
+                    Hit::Panel if session.panel_view() == deco_editor::PanelView::Output => {
+                        session.scroll_output(rows);
+                    }
                     Hit::Terminal { row, col } if program_wants_mouse(session, event) => {
                         return self.report_to_program(session, event, row, col, now_ms);
                     }
@@ -1219,6 +1255,9 @@ impl Driver {
             Action::Press(Button::Middle) => match under {
                 Hit::Tab { index } => {
                     self.act(session, now_ms, None, false, |s| s.close_tab_at(index))
+                }
+                Hit::TerminalTab { index } => {
+                    self.act(session, now_ms, None, false, |s| s.close_terminal_at(index))
                 }
                 Hit::Terminal { row, col } if program_wants_mouse(session, event) => {
                     self.held = Held::Program {
@@ -1335,7 +1374,11 @@ impl Driver {
             scm,
             disk,
             terminals,
+            last_task_files,
+            offered_tasks,
             terminal_at,
+            tree_refreshed_ms,
+            tree_refresh_from,
             ..
         } = self;
         *dirty = true;
@@ -1352,7 +1395,7 @@ impl Driver {
         // A key typed into the terminal is not an edit of the document, so
         // none of the handling below applies to it.
         if outcome == Outcome::TerminalInput {
-            pump_terminal(terminals, session);
+            pump_terminal(terminals, last_task_files, session);
             return Ok(Flow::Continue);
         }
         match outcome {
@@ -1410,7 +1453,13 @@ impl Driver {
                 // workspace.
                 let target = match remote {
                     Some(_) => target,
-                    None => resolve_path(&target, path.as_deref(), home.as_deref(), cwd.as_deref()),
+                    None => resolve_path_in_workspace(
+                        &target,
+                        tree_root.as_deref(),
+                        path.as_deref(),
+                        home.as_deref(),
+                        cwd.as_deref(),
+                    ),
                 };
                 session.prepare_save(now_ms);
                 let contents = session.save_contents();
@@ -1579,6 +1628,61 @@ impl Driver {
                 } else {
                     session.status =
                         Some("could not determine the configuration directory".to_owned());
+                }
+            }
+            Outcome::OpenFolder(target) => {
+                if remote.is_some() {
+                    session.status =
+                        Some("cannot switch workspace folder in a remote session".to_owned());
+                } else {
+                    let base = tree_root
+                        .clone()
+                        .or_else(|| workspace_root(path.as_deref()))
+                        .or_else(|| cwd.clone());
+                    let resolved = resolve_folder_path(&target, home.as_deref(), base.as_deref());
+                    if !resolved.exists() {
+                        session.status =
+                            Some(format!("folder {} does not exist", resolved.display()));
+                    } else if !resolved.is_dir() {
+                        session.status = Some(format!("{} is not a directory", resolved.display()));
+                    } else {
+                        switch_workspace_folder(
+                            session,
+                            resolved,
+                            tree_root,
+                            tree_refreshed_ms,
+                            tree_refresh_from,
+                            config_paths.as_ref(),
+                            lsp,
+                            scm,
+                            hosts,
+                            last_task_files,
+                            offered_tasks,
+                        );
+                    }
+                }
+            }
+            Outcome::RunTask(chosen) => {
+                if let Some(task) = chosen
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| offered_tasks.get(index))
+                    .cloned()
+                {
+                    let base = tree_root
+                        .clone()
+                        .or_else(|| workspace_root(path.as_deref()))
+                        .or_else(|| cwd.clone())
+                        .unwrap_or_else(|| PathBuf::from("."));
+                    let root = crate::tasks::tasks_workspace_root(&base);
+                    spawn_workspace_task(
+                        session,
+                        &task,
+                        &root,
+                        terminals,
+                        terminal_at,
+                        last_task_files,
+                    );
                 }
             }
             // The user chose a remembered permission to forget. The decision is
@@ -1822,7 +1926,13 @@ impl Driver {
                 // would produce a path on the wrong machine.
                 let target = match remote {
                     Some(_) => target,
-                    None => resolve_path(&target, path.as_deref(), home.as_deref(), cwd.as_deref()),
+                    None => resolve_path_in_workspace(
+                        &target,
+                        tree_root.as_deref(),
+                        path.as_deref(),
+                        home.as_deref(),
+                        cwd.as_deref(),
+                    ),
                 };
                 // A file already open keeps the encoding its tab has; a new
                 // one takes what it was read in.
@@ -1921,6 +2031,29 @@ impl Driver {
                 }
                 "editor.action.formatDocument" => lsp.request_formatting(session, false),
                 "editor.action.formatSelection" => lsp.request_formatting(session, true),
+                "workbench.action.tasks.build"
+                | "workbench.action.tasks.test"
+                | "workbench.action.tasks.runTask" => {
+                    if remote.is_some() {
+                        session.status =
+                            Some("workspace tasks run only in local sessions".to_owned());
+                    } else {
+                        let root = tree_root
+                            .clone()
+                            .or_else(|| workspace_root(path.as_deref()))
+                            .or_else(|| cwd.clone())
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        handle_task_command(
+                            session,
+                            command.as_str(),
+                            &root,
+                            terminals,
+                            terminal_at,
+                            last_task_files,
+                            offered_tasks,
+                        );
+                    }
+                }
                 "hideSuggestWidget" => lsp.dismiss_suggest(),
                 "selectNextSuggestion" => {
                     lsp.select_next();
@@ -2090,6 +2223,288 @@ fn reload_after_checkout(
     }
 }
 
+fn resolve_folder_path(typed: &Path, home: Option<&Path>, base: Option<&Path>) -> PathBuf {
+    let text = typed.to_string_lossy();
+    let raw = if let Some(rest) = text.strip_prefix('~') {
+        if rest.is_empty() || rest.starts_with('/') || rest.starts_with('\\') {
+            match home {
+                Some(home) => home.join(rest.trim_start_matches(['/', '\\'])),
+                None => typed.to_path_buf(),
+            }
+        } else {
+            typed.to_path_buf()
+        }
+    } else if typed.is_absolute() {
+        typed.to_path_buf()
+    } else if let Some(base) = base {
+        base.join(typed)
+    } else {
+        typed.to_path_buf()
+    };
+
+    let mut out = PathBuf::new();
+    for component in raw.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn switch_workspace_folder(
+    session: &mut Session,
+    dir: PathBuf,
+    tree_root: &mut Option<PathBuf>,
+    tree_refreshed_ms: &mut Option<u64>,
+    tree_refresh_from: &mut usize,
+    config_paths: Option<&deco_config::paths::ConfigPaths>,
+    lsp: &mut Lsp,
+    scm: &mut crate::scm::Scm,
+    hosts: &mut crate::extensions::Hosts,
+    last_task_files: &mut Vec<PathBuf>,
+    offered_tasks: &mut Vec<crate::tasks::TaskConfig>,
+) {
+    *tree_root = Some(dir.clone());
+    *tree_refreshed_ms = None;
+    *tree_refresh_from = 0;
+    last_task_files.clear();
+    offered_tasks.clear();
+
+    session.clear_workspace_settings();
+    for candidate in deco_config::paths::workspace_settings_candidates(&dir) {
+        match std::fs::read_to_string(&candidate) {
+            Ok(source) => {
+                session.set_workspace_settings(&source);
+                break;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                let msg = format!("{}: {error}", candidate.display());
+                session.append_output("config", &msg);
+                session.problems.push(msg);
+                break;
+            }
+        }
+    }
+
+    reload_workspace_snippets(session, config_paths, &dir);
+
+    session.clear_file_diagnostics();
+    session.set_workspace_root(dir.clone());
+    hosts.set_workspace_roots(vec![dir.clone()]);
+
+    lsp.detach();
+    *lsp = Lsp::new(session, Some(dir.clone()));
+    lsp.attach(session);
+
+    scm.shutdown();
+    *scm = crate::scm::Scm::new(&session.settings, Some(dir.clone()));
+
+    session.append_output("workspace", &format!("Opened {}", dir.display()));
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string());
+    session.status = Some(format!("Opened folder {name}"));
+}
+
+fn reload_workspace_snippets(
+    session: &mut Session,
+    config_paths: Option<&deco_config::paths::ConfigPaths>,
+    workspace: &Path,
+) {
+    use deco_config::snippets::FileKind;
+
+    let mut snippets = Vec::new();
+    let mut read_dir_snippets = |dir: &Path, workspace_only: bool| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut files: Vec<(PathBuf, FileKind)> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let kind = FileKind::of(&entry.file_name().to_string_lossy())?;
+                let usable = !workspace_only || kind == FileKind::Global;
+                (usable && entry.path().is_file()).then(|| (entry.path(), kind))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, kind) in files {
+            if let Ok(text) = std::fs::read_to_string(&path) {
+                let (found, problems) = deco_config::snippets::parse(&kind, &text);
+                snippets.extend(found);
+                for problem in problems {
+                    let msg = format!("{}: {problem}", path.display());
+                    session.append_output("config", &msg);
+                    session.problems.push(msg);
+                }
+            }
+        }
+    };
+
+    if let Some(paths) = config_paths {
+        if paths.snippets.is_dir() {
+            read_dir_snippets(&paths.snippets, false);
+        }
+    }
+    for dir in [workspace.join(".deco"), workspace.join(".vscode")] {
+        read_dir_snippets(&dir, true);
+    }
+    session.snippets = snippets;
+}
+
+fn handle_task_command(
+    session: &mut Session,
+    command: &str,
+    base: &Path,
+    terminals: &mut Vec<Shell>,
+    terminal_at: &TerminalAt,
+    last_task_files: &mut Vec<PathBuf>,
+    offered_tasks: &mut Vec<crate::tasks::TaskConfig>,
+) {
+    let root_buf = crate::tasks::tasks_workspace_root(base);
+    let root = root_buf.as_path();
+    let loaded = crate::tasks::load_tasks(root);
+    for problem in &loaded.problems {
+        session.append_output("task", problem);
+        if !session.problems.contains(problem) {
+            session.problems.push(problem.clone());
+        }
+    }
+    if !loaded.found {
+        session.status = Some("no tasks.json found in workspace".to_owned());
+        return;
+    }
+    if loaded.tasks.is_empty() {
+        session.status = Some("no tasks configured in tasks.json".to_owned());
+        return;
+    }
+
+    let wanted_group = match command {
+        "workbench.action.tasks.build" => Some(crate::tasks::GroupKind::Build),
+        "workbench.action.tasks.test" => Some(crate::tasks::GroupKind::Test),
+        _ => None,
+    };
+
+    if let Some(group) = wanted_group {
+        match crate::tasks::select_for_group(&loaded.tasks, group) {
+            crate::tasks::GroupSelection::Immediate(index) => {
+                let task = loaded.tasks[index].clone();
+                spawn_workspace_task(
+                    session,
+                    &task,
+                    root,
+                    terminals,
+                    terminal_at,
+                    last_task_files,
+                );
+                return;
+            }
+            crate::tasks::GroupSelection::Pick(indices) => {
+                let entries: Vec<_> = indices
+                    .iter()
+                    .map(|&idx| loaded.tasks[idx].palette_entry(idx))
+                    .collect();
+                *offered_tasks = loaded.tasks;
+                session.offer_tasks(entries);
+                return;
+            }
+            crate::tasks::GroupSelection::FallbackAll => {
+                let entries: Vec<_> = loaded
+                    .tasks
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, task)| task.palette_entry(idx))
+                    .collect();
+                *offered_tasks = loaded.tasks;
+                session.offer_tasks(entries);
+                session.status = Some(match group {
+                    crate::tasks::GroupKind::Build => {
+                        "no build task marked; choose a task to run".to_owned()
+                    }
+                    crate::tasks::GroupKind::Test => {
+                        "no test task marked; choose a task to run".to_owned()
+                    }
+                });
+                return;
+            }
+            crate::tasks::GroupSelection::Empty => {}
+        }
+    }
+
+    let entries: Vec<_> = loaded
+        .tasks
+        .iter()
+        .enumerate()
+        .map(|(idx, task)| task.palette_entry(idx))
+        .collect();
+    *offered_tasks = loaded.tasks;
+    session.offer_tasks(entries);
+}
+
+fn spawn_workspace_task(
+    session: &mut Session,
+    task: &crate::tasks::TaskConfig,
+    root: &Path,
+    terminals: &mut Vec<Shell>,
+    terminal_at: &TerminalAt,
+    last_task_files: &mut Vec<PathBuf>,
+) {
+    if !matches!(terminal_at, TerminalAt::Here) {
+        session.status = Some("workspace tasks run only in local sessions".to_owned());
+        return;
+    }
+    let Some((id, cols, rows)) = session.allocate_task_terminal() else {
+        session.status = Some("no room for the terminal in this window".to_owned());
+        return;
+    };
+
+    if !task.matchers.is_empty() {
+        for prev in last_task_files.drain(..) {
+            if session.document.path.as_deref() == Some(prev.as_path()) {
+                session.set_diagnostics(Vec::new());
+            } else {
+                session.set_file_diagnostics(prev, Vec::new());
+            }
+        }
+    }
+
+    let vars = crate::tasks::VariableContext::from_session(root, session);
+    let (pty_cmd, resolved_cwd, display) = task.to_pty_command(&vars);
+    session.append_output("task", &format!("Running `{}`: {display}", task.label));
+
+    match deco_term::pty::Pty::spawn(&pty_cmd, deco_term::pty::Size { cols, rows }) {
+        Ok(pty) => {
+            session.terminal_started(id, cols, rows);
+            session.set_terminal_title(id, Some(task.label.clone()));
+            let header = format!("> Executing task: {} ({display})\r\n", task.label);
+            session.terminal_output(id, header.as_bytes());
+            terminals.push(Shell {
+                id,
+                pty: Backend::Here(pty),
+                quiet_since: None,
+                task: Some(crate::tasks::RunningTask::new(
+                    task.label.clone(),
+                    resolved_cwd,
+                    task.matchers.clone(),
+                )),
+            });
+            session.status = Some(format!("Running task `{}`", task.label));
+        }
+        Err(error) => {
+            let program = pty_cmd.program.to_string_lossy().into_owned();
+            let reason = format!("{program}: {error}");
+            session.append_output("task", &format!("Failed `{}`: {reason}", task.label));
+            session.terminal_failed(id, &reason);
+        }
+    }
+}
+
 /// The commands this frontend implements, for the command palette.
 ///
 /// Only the commands the core cannot run on its own, because they need the
@@ -2112,6 +2527,9 @@ pub fn frontend_commands() -> Vec<deco_editor::commands::PaletteEntry> {
         ("workbench.action.quickOpen", "Go to File"),
         ("workbench.action.findInFiles", "Find in Files"),
         ("workbench.action.replaceInFiles", "Replace in Files"),
+        ("workbench.action.tasks.build", "Tasks: Run Build Task"),
+        ("workbench.action.tasks.test", "Tasks: Run Test Task"),
+        ("workbench.action.tasks.runTask", "Tasks: Run Task"),
         (
             "deco.extensions.forgetPermission",
             "Extensions: Forget a Permission Decision",
@@ -2555,8 +2973,19 @@ fn workspace_root(path: Option<&Path>) -> Option<PathBuf> {
 /// `notes.txt` and then choosing `notes.txt` from quick open would open it
 /// twice, in two buffers with separate undo histories. `deco::startup::absolute`
 /// prevents the same bug for a path on the command line.
+#[cfg(test)]
 fn resolve_path(
     typed: &Path,
+    started_with: Option<&Path>,
+    home: Option<&Path>,
+    cwd: Option<&Path>,
+) -> PathBuf {
+    resolve_path_in_workspace(typed, None, started_with, home, cwd)
+}
+
+fn resolve_path_in_workspace(
+    typed: &Path,
+    tree_root: Option<&Path>,
     started_with: Option<&Path>,
     home: Option<&Path>,
     cwd: Option<&Path>,
@@ -2574,7 +3003,11 @@ fn resolve_path(
     if typed.is_absolute() {
         return typed.to_path_buf();
     }
-    match workspace_root(started_with).or_else(|| cwd.map(Path::to_path_buf)) {
+    match tree_root
+        .map(Path::to_path_buf)
+        .or_else(|| workspace_root(started_with))
+        .or_else(|| cwd.map(Path::to_path_buf))
+    {
         Some(root) => root.join(typed),
         // Neither a workspace nor a readable working directory. The path is
         // returned as typed.

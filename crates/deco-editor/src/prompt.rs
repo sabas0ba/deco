@@ -48,6 +48,10 @@ pub enum PromptKind {
     SaveAs,
     /// `ctrl+o`: which file to open.
     OpenPath,
+    /// `ctrl+k ctrl+o`: which workspace directory to open.
+    OpenFolder,
+    /// `workbench.action.tasks.runTask`: which workspace task to run.
+    Tasks,
     /// `ctrl+shift+f`: what to look for across the workspace.
     SearchQuery,
     /// `ctrl+shift+h`: what to put in place of it, everywhere.
@@ -127,6 +131,8 @@ impl PromptKind {
             Self::SaveWithEncoding => "Save with encoding:",
             Self::SaveAs => "Save as:",
             Self::OpenPath => "Open file:",
+            Self::OpenFolder => "Open folder:",
+            Self::Tasks => "Select task:",
             Self::SearchQuery => "Search:",
             Self::ReplaceQuery => "Replace with:",
             Self::Rename => "Rename to:",
@@ -155,7 +161,12 @@ impl PromptKind {
         match (self, count) {
             (Self::GoToLine, _) => "",
             // No list: a path is typed, not chosen.
-            (Self::SaveAs, _) | (Self::OpenPath, _) | (Self::SearchQuery, _) => "",
+            (Self::SaveAs, _)
+            | (Self::OpenPath, _)
+            | (Self::OpenFolder, _)
+            | (Self::SearchQuery, _) => "",
+            (Self::Tasks, 1) => "task",
+            (Self::Tasks, _) => "tasks",
             (Self::ReplaceQuery, _) => "",
             // No list: a new name is typed, not chosen.
             (Self::Rename, _) => "",
@@ -218,6 +229,8 @@ impl PromptKind {
             }
             Self::SaveAs => "save as",
             Self::OpenPath => "open file",
+            Self::OpenFolder => "open folder",
+            Self::Tasks => "the task picker",
             Self::SearchQuery => "search in files",
             Self::ReplaceQuery => "replace in files",
             Self::Rename => "rename symbol",
@@ -275,6 +288,7 @@ impl PromptKind {
                 | Self::ConfirmCheckout
                 | Self::SnippetChoice
                 | Self::EndOfLine
+                | Self::Tasks
         )
     }
 }
@@ -397,6 +411,13 @@ impl Prompt {
         };
         prompt.refilter();
         prompt
+    }
+
+    /// Sets the prompt's typed query (caret at the end, unselected) and re-filters
+    /// the choices.
+    pub fn set_query(&mut self, query: String) {
+        self.input.set(query);
+        self.refilter();
     }
 
     /// What kind of prompt this is.

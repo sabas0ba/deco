@@ -25,8 +25,9 @@ pub mod settings;
 pub mod snippets;
 
 pub use editor::{
-    AutoClosingBrackets, AutoIndent, AutoSave, CursorStyle, EditorSettings, EolSetting,
-    LineNumbers, RenderWhitespace, SideBarLocation, TabCompletion, WordWrap, WrappingIndent,
+    AutoClosingBrackets, AutoClosingDelete, AutoIndent, AutoSave, AutoSurround, CursorStyle,
+    EditorSettings, EolSetting, LineNumbers, RenderWhitespace, SideBarLocation, TabCompletion,
+    WordWrap, WrappingIndent,
 };
 pub use jsonc::{parse as parse_jsonc, JsoncError};
 pub use settings::{Scope, Settings, SettingsError};
