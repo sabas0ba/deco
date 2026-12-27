@@ -1,149 +1,96 @@
-# Tabs
+# タブと分割
 
-deco holds one document per tab. The tab bar is shown when two or more documents are open.
+`deco` は 1 つのドキュメントを 1 つのタブで保持します。2 つ以上のドキュメントが開いているときにタブバーを表示します。
 
-![Opening a second file, switching, a refused close, and a successful one](img/tabs.svg)
+![2 つ目のファイルを開き、タブを切り替え、未保存警告を確認して閉じる動作](img/tabs.svg)
 
-| Key | Command |
+| キー / 操作 | コマンド |
 | --- | --- |
 | `ctrl+tab` | `workbench.action.nextEditor` |
 | `ctrl+shift+tab` | `workbench.action.previousEditor` |
-| `ctrl+w` | `workbench.action.closeActiveEditor` |
+| `ctrl+w` / タブの中クリック | `workbench.action.closeActiveEditor` |
 | `ctrl+n` | `workbench.action.files.newUntitledFile` |
+| `ctrl+k enter` | `workbench.action.keepEditor` |
+| コマンドパレット | `workbench.action.closeOtherEditors` |
+| コマンドパレット | `workbench.action.closeSavedEditors` |
+| コマンドパレット | `workbench.action.closeAllEditors` |
+| コマンドパレット | `copyFilePath` / `copyRelativeFilePath` |
 
-All four are also in the command palette. `deco a.rs b.rs c.rs` opens each file in its own tab and focuses the first one.
+`deco a.rs b.rs c.rs` のように複数ファイルを指定して起動すると、それぞれを別タブで開いたうえで先頭のファイルにフォーカスします。`-g a.rs:10:4` のように行・列を指定して開くことも可能です。
 
-## What a tab keeps
+## 各タブが保持する状態
 
-Each tab retains its text, **undo history**, cursor and scroll position, syntax highlighting state and language-server **diagnostics** when another tab becomes active. `ctrl+z` applies to the active document's undo history.
+各タブは非アクティブの間も自身のテキストバッファ、**undo 履歴**、カーソル位置、スクロール位置、シンタックスハイライト状態、LSP **診断情報**、およびファイル内検索バーの表示状態と一致箇所を独立して保持します。検索文字列そのものは VS Code と同様にタブ間で共有されるため、別タブで `ctrl+f` や `F3` を押すと直前の検索語をそのまま検索できます。
 
-Each tab retains its find bar and matches while inactive. Two tabs can retain different searches.
+## タブ管理の規則
 
-The **search string is shared** between tabs even though the bar is not, as in VS Code. Opening find in another file shows the same query, and `F3` in a tab that has not been searched uses the last query.
+- **同一パスの重複オープン防止**: 既に開いているファイルを再度開くと、新規タブを作らず既存タブに切り替えます（`.` や `..` を正規化して比較します。コア層はファイルシステムを持たないため symlink の実体解決は行いません）。同じファイルを 2 箇所に並べて表示したい場合は [`ctrl+\` による画面分割](#画面分割)を使用します。
+- **未保存タブの保護**: 未保存の変更があるタブで `ctrl+w`（または `closeOtherEditors` / `closeAllEditors` / 中クリック）を実行するとクローズを拒否し、対象ファイル名を status bar に通知します。変更を破棄して閉じる場合はコマンドパレットの `Revert and Close Editor` を使用します。
+- **最後のタブを閉じた場合**: 空の Untitled ドキュメントが 1 つ残ります。
+- **初期 Untitled タブの置換**: 未編集・未命名の空タブが表示されている状態でファイルを開くと、空タブを残さずそのタブを置き換えます。
 
-Opening a *different document* in the same tab clears the matches, because they no longer apply.
+## Preview タブ
 
-While the editor is split, both groups show the same tab and therefore share the find state. Moving between groups closes the bar, because its current match is at the *other* group's cursor. A find bar per group requires a tab list per group, which is not implemented yet.
+<a id="previews"></a>
 
-## The rules, and why
+`workbench.editor.enablePreview`（既定 `true`）が有効な場合、[ファイルツリー](files.md)でシングルクリック、`enter`、または `space` により開いたファイルは **preview タブ**（タブ名が斜体表示）になります。preview タブのままファイルツリーで別のファイルを開くと、タブを増やさずそのタブを置き換えます。以下のいずれかの操作を行うと通常のタブに昇格し、以降は置き換えられなくなります。
 
-- **An open file is switched to, not opened twice.** In deco a tab *is* a document, with no separate view layer, so two tabs for one file would be two diverging copies. To show one file twice, use a split with [`ctrl+\`](#splitting), which gives two views of one buffer, as VS Code does. Paths are compared after resolving `.` and `..` segments, so `deco src/main.rs` and the same file chosen from `ctrl+p` use one tab. **Symlinks are not resolved**: two names for one file through a link open two tabs, as in VS Code. Detecting this would require filesystem access, which the core does not have.
-- **A dirty tab refuses to close and names the file**: `main.rs has unsaved changes — save it first`. [Reverting](#throwing-changes-away) discards the changes so the tab can be closed.
-- **Closing the last tab leaves an untitled document.** The session always shows a document.
-- **Opening a file replaces a pristine untitled tab** (unmodified, unnamed and empty) rather than opening beside it. This is VS Code's rule, and it prevents `deco file.rs` from starting with an empty tab next to the file.
-- The dirty marker in the bar is the same `*` used in the status bar.
+- テキストを編集する
+- `ctrl+k enter` (`workbench.action.keepEditor`) を実行する
+- ファイルツリーのダブルクリックや Quick Open (`ctrl+p`) など preview 以外の経路で開き直す
 
-## Previews
+## LSP との連動
 
-With `workbench.editor.enablePreview` (default `true`, as in VS Code), a file opened from the [file tree](files.md) with `enter` or `space` opens as a **preview**: its title is in italics, and the next file opened from the tree replaces it instead of opening beside it. A preview becomes an ordinary tab when:
+タブを切り替えると LSP サーバへ `didClose` / `didOpen` が送出され、言語が異なる場合は対応する言語サーバへ切り替わります。定義ジャンプ (`F12`) が別ファイルを指す場合は新規タブ（既に開いていればそのタブ）で開くため、編集中の未保存タブを保存せずにジャンプできます。
 
-- its text is edited;
-- `ctrl+k enter` (`workbench.action.keepEditor`) keeps it;
-- it is opened again by any other means, such as `ctrl+p`.
+## 保存・一括保存・別名保存
 
-A file opened any other way — quick open, a search result, go to definition, the problems view, the command line — is never a preview. VS Code's `workbench.editor.enablePreviewFromQuickOpen` and `enablePreviewFromCodeNavigation` default to `false`, which is this behaviour; deco does not read those two settings. With `enablePreview` set to `false`, every file opens in its own tab.
+`ctrl+k s` (`workbench.action.files.saveAll`) は未保存の変更を持つすべての名前付きタブを一括保存し、保存件数を報告します。各タブは自身の言語別設定（`files.insertFinalNewline` や `files.trimTrailingWhitespace` など）に従って書き込まれ、書き込みに失敗したタブのみ未保存状態のまま残ります。
 
-The italics depend on the terminal: most draw them, and one that does not draws a preview's title like any other.
+![2 つのタブを編集して ctrl+k s で一括保存する動作](img/save-all.svg)
 
-## Language servers follow the active tab
+`ctrl+shift+s` (`workbench.action.files.saveAs`)、または Untitled タブでの `ctrl+s` は保存先パスの入力プロンプトを開きます。相対パスは workspace ルート基準で解決され、先頭の `~` はホームディレクトリに展開されます。新しい拡張子で保存すると言語判定とハイライトが自動的に更新されます。
 
-Switching tabs tells the server which file is on screen (`didClose`/`didOpen`). Switching to a file in a different language switches to that language's server. A server publishes diagnostics for every file it knows about, but only the visible document's diagnostics are displayed. When a tab becomes active again, its diagnostics are taken from the stored set.
+![notes.txt を Cargo.toml として別名保存し TOML ハイライトへ切り替わる動作](img/save-as.svg)
 
-**Go-to-definition across files now opens a new tab** (or switches to the tab already holding the file). It previously refused to jump while the current document had unsaved changes, because jumping replaced the document. With tabs, the current document is kept, so the restriction has been removed.
-
-## Colours
-
-The bar uses the theme's tab colour keys (`tab.activeBackground`, `tab.activeForeground`, `tab.inactiveBackground`, `tab.inactiveForeground`, `editorGroupHeader.tabsBackground`), with fallbacks for themes that do not set them.
-
-## Saving several at once
-
-`ctrl+k s` writes every tab with unsaved changes and reports how many were written.
-
-![Editing two tabs and saving both with ctrl+k s](img/save-all.svg)
-
-Each write result is reported individually, so a failed write leaves *that* tab dirty instead of the whole batch being marked saved. The failure reason is stored where it can be read later, because the one-line status bar cannot show several failures.
-
-A dirty **untitled** document is counted and skipped, because it has no filename to write to and deco does not invent one.
-
-Each tab is written with its **own** settings, not the active tab's. `files.insertFinalNewline` can be set per language, so a batch that saves a `.md` and a `.txt` applies each file's configuration.
-
-| Key | Command |
-| --- | --- |
-| `ctrl+s` | `workbench.action.files.save` |
-| `ctrl+k s` | `workbench.action.files.saveAll` |
-
-The loop and its reporting are in the core, and only the write itself is in the frontend. Both frontends therefore report the same results for the same batch, and the behaviour is tested without a filesystem.
-
-## Saving somewhere else
-
-`ctrl+shift+s` opens a Save As prompt containing the current path, fully selected. Typing replaces the path; a caret movement key such as `home` or `left` keeps it for editing.
-
-![Saving notes.txt as Cargo.toml, which makes it TOML](img/save-as.svg)
-
-Saving under a new name reruns language detection. For example, saving `notes.txt` as `Cargo.toml` enables the TOML lexer and `[toml]` settings. A language selected manually with `ctrl+k m` remains selected.
-
-A relative path is resolved against the workspace root and `~` is expanded, so `~/notes.md` and `docs/notes.md` both work. Relative paths do not depend on the directory deco was launched from.
-
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
 | `ctrl+s` | `workbench.action.files.save` |
 | `ctrl+k s` | `workbench.action.files.saveAll` |
 | `ctrl+shift+s` | `workbench.action.files.saveAs` |
 
-**`ctrl+s` on an untitled document opens the save-as prompt**, as in VS Code. deco does not generate a filename for it.
+## 変更の破棄 (Revert)
 
-The prompt returns the path **exactly as typed**. The frontend resolves it, writes the file, and reports the resolved path. Resolving requires a home directory and a working directory, which the core does not have.
+<a id="throwing-changes-away"></a>
 
-## Throwing changes away
+コマンドパレットの `Revert File` (`workbench.action.files.revert`) はディスクからファイルを再読み込みし、`Revert and Close Editor` は再読み込み後にタブを閉じます。再読み込みも 1 つの undo ステップとして記録されるため、誤って実行した場合でも `ctrl+z` で元のバッファ内容を復元できます。読み取りに失敗した場合は未保存の編集内容を保持します。Untitled タブに対する Revert はバッファを空に戻します。
 
-`Revert File` in the palette re-reads the document from disk, and `Revert and Close Editor` also closes it. Neither has a default key, as in VS Code.
+## 外部プログラムによるファイル変更の検知
 
-**Reverting re-reads the file instead of using a stored copy.** Storing a second copy of every open file would double the memory used by large files, and re-reading also picks up changes made to the file on disk.
+<a id="files-changed-by-other-programs"></a>
 
-Reverting creates an undo entry, so `ctrl+z` restores the previous buffer contents. If reading the file fails, the buffer remains unchanged.
+ローカルセッションでは TUI / GUI ともにアイドル中およそ 1 秒間隔で開いているファイルの更新時刻とサイズを確認し、変化があれば内容を読み取って比較します（リモートセッションは対象外）。
 
-An **untitled** document reverts to empty, since there is no file to re-read and it started empty. This is also how to close a scratch buffer without saving it.
+- **未編集のタブ**: 新しい内容を自動的に読み込み、1 ステップの undo 履歴として記録します。
+- **未保存の編集があるタブ**: バッファを上書きせず status bar で外部変更を通知します。その状態で `ctrl+s` を押すと 1 回目は上書きを拒否して警告し、続けてもう一度 `ctrl+s` を押した場合のみ上書き保存します（自動保存や `Save All` が無断で上書きすることはありません）。
 
-## Files changed by other programs
+## 未保存変更がある状態での終了確認
 
-deco checks the open files about once a second while no key is being pressed, by comparing each file's modification time and size with what they were when deco last read or wrote it. A file whose state changed is read and compared by content, so touching a file without changing it is not reported. Only local files are checked; a remote session's files are not. The GPU frontend does not check yet.
+未保存のタブが残っている状態で `ctrl+q` を押すと、1 回目は終了を拒否して対象タブの一覧を表示します（例: `2 tabs have unsaved changes: a.txt, b.rs`）。直後のキー入力でもう一度 `ctrl+q` を押すと保存せず終了します。間に別のキーを押した場合は終了確認状態が解除されます。
 
-- **A document with no unsaved changes takes the new text**, and the status line says it was reloaded. The reload is one undo step, so `ctrl+z` brings back the text shown before.
-- **A document with unsaved changes keeps them.** The status line reports the change once, and `Revert File` loads the file's text instead.
-- **Saving over such a file needs a second `ctrl+s`.** The first refuses and says why; the second overwrites the file. Auto-save never overwrites it, and `Save All` skips it and reports it as not saved.
-- A file that can no longer be read is reported once, and the tab keeps its text.
+## 画面分割
 
-Checking uses the filesystem's metadata rather than change notifications, which would need a platform-specific dependency for each operating system. A change made and undone within one second is therefore not seen, and a change that keeps both the size and the modification time is not seen either.
+<a id="splitting"></a>
 
-## Quitting with work unsaved
+`ctrl+\` (`workbench.action.splitEditor`) はアクティブなドキュメントの 2 つ目のビューを横に並べて開き、`ctrl+1` / `ctrl+2` でフォーカスを切り替えます。
 
-`ctrl+q` refuses once and lists the unsaved documents, for example `2 tabs have unsaved changes: a.txt, b.rs`. A second `ctrl+q` quits anyway.
+![画面分割、片側のスクロール、編集の同期、分割解除](img/split.svg)
 
-The second `ctrl+q` must be the **next keystroke**. Any intervening key cancels the pending quit confirmation.
+両グループは **1 つのバッファと undo 履歴を共有する 2 つのビュー**であり、片方での編集は即座にもう片方へ反映されますが、**カーソル位置とスクロール位置はグループごとに独立**しています。分割中に `ctrl+w` を押すと、タブを閉じる前にまず 2 つ目のグループを閉じて単一表示に戻ります。
 
-The session performs the check over every tab, not only the visible one, so both frontends use it. This applies the same protection as `ctrl+w` to quitting.
-
-## Splitting
-
-`ctrl+\` opens a second view of the file beside the first, and `ctrl+1` / `ctrl+2` move keyboard focus between them.
-
-![Splitting, scrolling one group, editing, and closing the split](img/split.svg)
-
-**One buffer, two views.** Two documents would be two diverging copies of one file, and the last one saved would overwrite the other. An edit in either group therefore appears in both, and there is one undo history. Each group keeps its own **scroll position and cursor**. Scrolling the second group to the end of a function leaves the first at the top.
-
-The new group receives keyboard focus.
-
-`ctrl+w` closes the second group before it closes any tab, so after a split it first restores the single view. Moving between groups closes the find bar, because its matches were found in the other view and its current match is at that group's cursor.
-
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
 | `ctrl+\` | `workbench.action.splitEditor` |
-| `ctrl+1` / `ctrl+2` | `workbench.action.focusFirstEditorGroup` / `…Second…` |
+| `ctrl+1` / `ctrl+2` | `workbench.action.focusFirstEditorGroup` / `workbench.action.focusSecondEditorGroup` |
 
-Each column is drawn with its own gutter, and the widths differ by at most one cell. A rule marks the boundary, because a blank column would look like part of the file with shorter lines.
-
-**Two groups, and both show the same file.** A third group, or two groups with *different* files, requires a tab list per group. Currently the session has one list, which both groups use. `ctrl+3` reports that there is no third group.
-
-## Not built yet
-
-A click on a tab shows it, and a click in a group gives it the keyboard; see [The mouse](mouse.md). Tabs cannot be dragged. A bar wider than the terminal is truncated rather than scrolled, and every tab is still reachable with `ctrl+tab`. The GPU frontend draws the same bar and groups.
+現時点ではセッション全体で 1 つのタブリストを共有しているため、左右のグループに異なるファイルを同時表示する構成や 3 分割以上には対応していません。また、タブのドラッグ並び替えは未実装です。

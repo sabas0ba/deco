@@ -1,90 +1,91 @@
-# The sidebar, in reading order. `path` is the source file. The layout matches
-# it against `page.path` to find the current entry. The previous/next links at
-# the bottom of a page follow this order.
-#
-# A new page in this directory is not in the navigation until it is listed here.
+# サイドバーおよび前後ページ送りの定義。`path` は docs/ 内のソースファイル名に対応する。
 
-- title: Overview
+- title: 概要
   path: README.md
   url: /
-  blurb: What deco is, and what these pages cover
+  blurb: deco の構成とドキュメント一覧
 
-- title: Editing
+- title: テキスト編集
   path: editing.md
   url: /editing.html
-  blurb: Motion, selection, line operations, multiple cursors, undo
+  blurb: カーソル移動、コメント、自動インデント、マルチカーソル、折り返し、undo
 
-- title: Tabs
+- title: タブと分割
   path: tabs.md
   url: /tabs.html
-  blurb: Several documents, one per tab; what a tab keeps
+  blurb: 複数ドキュメント管理、preview、保存、外部変更検知、画面分割
 
-- title: Chrome
+- title: 画面領域 (Chrome)
   path: chrome.md
   url: /chrome.html
-  blurb: The side bar and the panel, and where the space comes from
+  blurb: side bar・panel・Zen Mode のレイアウト計算とフォーカス管理
 
-- title: The integrated terminal
+- title: 統合ターミナル
   path: terminal.md
   url: /terminal.html
-  blurb: A shell in the panel, which keys it gets, and how it is drawn
+  blurb: panel 内シェル実行、プロファイル、キー振り分け、VT パーサと描画
 
-- title: The file tree
+- title: ファイルツリー
   path: files.md
   url: /files.html
-  blurb: Walking the workspace, opening files, and changing them
+  blurb: workspace 走査、ファイル作成・改名・削除、ツリー専用 undo
 
-- title: Git
+- title: Git 連携
   path: git.md
   url: /git.html
-  blurb: The branch, the gutter marks, and staging and committing
+  blurb: status bar 表示、gutter 差分記号、side-by-side diff、stage・commit・branch 切替
 
-- title: Syntax highlighting
+- title: シンタックスハイライト
   path: highlighting.md
   url: /highlighting.html
-  blurb: Scopes, languages, choosing one, and why not tree-sitter
+  blurb: TextMate scope 互換 lexer、対応言語、言語モード切替
 
-- title: Find and replace
+- title: 検索と置換
   path: find-and-replace.md
   url: /find-and-replace.html
-  blurb: ctrl+f, ctrl+h, F3, and the multi-cursor find keys
+  blurb: ファイル内検索・置換、正規表現、workspace 横断一括置換
 
-- title: Running commands
+- title: コマンドとナビゲーション
   path: commands.md
   url: /commands.html
-  blurb: Command palette, quick open, go to symbol, search in files
+  blurb: コマンドパレット、Quick Open、シンボル移動、全文検索、行移動
 
-- title: Language servers
+- title: Language Server (LSP)
   path: language-servers.md
   url: /language-servers.html
-  blurb: Diagnostics, hover, definition, completion, formatting
+  blurb: 診断、hover、定義・参照ジャンプ、補完、semantic tokens、整形、rename、code action
 
-- title: Snippets
+- title: スニペット
   path: snippets.md
   url: /snippets.html
-  blurb: Fields, variables, transforms, and your own snippet files
+  blurb: プレースホルダ、変数、正規表現変換、ユーザースニペット、Tab 補完
 
-- title: Configuration
+- title: マウス操作
+  path: mouse.md
+  url: /mouse.html
+  blurb: テキスト・タブ・ツリー・panel・ターミナルにおけるクリック、ドラッグ、ホイール操作
+
+- title: 設定とテーマ
   path: configuration.md
   url: /configuration.html
-  blurb: settings.json, keybindings.json, themes, and where they are read from
+  blurb: settings.json、keybindings.json、文字エンコーディング、カラー theme、設定ホットリロード
 
-- title: Extensions
+- title: 拡張機能とサンドボックス
   path: extensions.md
   url: /extensions.html
-  blurb: The capability model, and why an extension gets less power here
+  blurb: 4 層隔離モデル、capability broker、権限管理、AI 機能無効化設定
 
-- title: Testing
-  path: testing.md
-  url: /testing.html
-  blurb: Unit tests, end-to-end scenarios, and what each one is for
-
-- title: Remote
+- title: リモート開発
   path: remote.md
   url: /remote.html
-  blurb: SSH, container and WSL authorities — and which half exists
+  blurb: SSH・コンテナ・WSL 接続、リモートサーバのディレクトリ制限、ポート転送
 
-- title: Roadmap
+- title: テスト構成
+  path: testing.md
+  url: /testing.html
+  blurb: 単体テスト、E2E シナリオ、コンテナ内 GPU フロントエンド検証
+
+- title: ロードマップ
   path: roadmap.md
   url: /roadmap.html
-  blurb: What VS Code has that deco does not, and the plan for each
+  blurb: 未実装機能、前提条件、段階的な実装計画

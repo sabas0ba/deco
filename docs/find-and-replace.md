@@ -1,114 +1,75 @@
-# Find and replace
+# 検索と置換
 
-Search is literal by default; `alt+r` switches to [regular expressions](#regular-expressions). The find bar searches the active document. For workspace search, use [Find in Files](commands.md#search-in-files); workspace replacement is described [below](#replacing-across-the-workspace).
+検索は既定でリテラル一致であり、`alt+r` で[正規表現モード](#regular-expressions)に切り替わります。ファイル内検索バーはアクティブなドキュメントを対象とし、プロジェクト全体の検索には [`ctrl+shift+f`](commands.md#search-in-files)、一括置換には下記の [`ctrl+shift+h`](#replacing-across-the-workspace) を使用します。
 
-## Finding
+## ファイル内検索
 
-`ctrl+f` opens the bar with the selection, if there is one, as the query. The query is selected, so typing replaces it instead of appending. Typing narrows the query, `enter` and `F3` move forward, `shift+enter` and `shift+F3` move back, and both directions wrap. `alt+c`, `alt+w` and `alt+r` toggle case sensitivity, whole-word matching and regular expressions; a capital letter in `[aa ww rr]` means the option is on.
+`ctrl+f` (`actions.find`) は選択範囲があればそれを初期クエリ（全選択状態）として検索バーを開きます。`enter` / `F3` で次の一致、`shift+enter` / `shift+F3` で前の一致へ移動します。`alt+c`（大文字・小文字区別）、`alt+w`（単語単位）、`alt+r`（正規表現）で検索条件を切り替え、有効な項目はバー右側の `[aa ww rr]` が大文字表示になります。
 
-![Opening the find bar, stepping through matches, and toggling whole-word](img/find.svg)
+![検索バーを開き、一致箇所を順に移動し、単語単位一致を切り替える動作](img/find.svg)
 
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
 | `ctrl+f` | `actions.find` |
 | `F3` / `enter` | `editor.action.nextMatchFindAction` |
 | `shift+F3` / `shift+enter` | `editor.action.previousMatchFindAction` |
-| `alt+c` | `toggleFindCaseSensitive` |
-| `alt+w` | `toggleFindWholeWord` |
-| `alt+r` | `toggleFindRegex` |
+| `alt+c` / `alt+w` / `alt+r` | `toggleFindCaseSensitive` / `toggleFindWholeWord` / `toggleFindRegex` |
 | `escape` | `closeFindWidget` |
 
-All matches are highlighted with `editor.findMatchHighlightBackground`, and the current match with `editor.findMatchBackground`. These are VS Code's theme keys, with VS Code's distinction between the current match and the others. The readout on the right shows `3 of 7`. If the selection no longer corresponds to a match, it shows only the total, such as `7 results`.
+一致箇所はテーマの `editor.findMatchHighlightBackground`、現在選択中の一致箇所は `editor.findMatchBackground` で強調され、`3 of 7` の形式で位置が表示されます。検索バーを閉じた状態でも `F3` で直前のクエリ（未設定時は選択文字列またはカーソル下の単語）を検索できます。
 
-`F3` also works when the bar is closed. Without a query, it searches for the selection or for the word under the cursor, and reports the match position in the status bar, because the bar is not available to show a count.
+## ファイル内置換
 
-**Case sensitivity is off by default**, as in VS Code's find widget. `ctrl+d` behaves the opposite way, because there you selected the exact text.
+`ctrl+h` (`editor.action.startFindReplaceAction`) は検索バーに 2 行目の置換入力欄を開きます。`tab` / `shift+tab` で検索欄と置換欄を移動し、置換欄での `enter` で現在の一致を置換して次へ進み、`ctrl+alt+enter` でファイル内の全一致を **1 つの undo ステップ**として一括置換します。
 
-## Replacing
+![置換欄を開いて全一致を一括置換する動作](img/replace.svg)
 
-`ctrl+h` opens the same bar with a second row. `tab` and `shift+tab` move between
-the two inputs, `enter` on the replacement replaces the current match and steps to
-the next, and `ctrl+alt+enter` replaces every match **in one undo step**.
-
-Keyboard focus starts in the field that still needs input: the **replacement** when the query was seeded from a selection or typed earlier, and the **query** when there is no query yet.
-
-![Opening the replace row, filling both fields, and replacing every match](img/replace.svg)
-
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
 | `ctrl+h` | `editor.action.startFindReplaceAction` |
-| `enter` (on the replacement) | `editor.action.replaceOne` |
+| `enter` (置換欄フォーカス時) | `editor.action.replaceOne` |
 | `ctrl+alt+enter` | `editor.action.replaceAll` |
 | `tab` / `shift+tab` | `deco.find.toggleField` |
 
-Two cases deliberately replace nothing:
+カーソルが一致箇所上にない状態で `replaceOne` を実行した場合は、誤置換を防ぐため置換せず最も近い一致箇所への移動のみを行います。また、置換後の文字列が元の文字列と同一になる箇所はスキップし、不要な未保存フラグや空の undo 履歴を作りません。
 
-- **Replace with the cursor not on a match moves to a match without changing anything.** VS Code does the same. The keypress is ambiguous, and replacing text you cannot see is worse than requiring a second keypress.
-- **A match that already equals the replacement is skipped.** Replacing `foo` with `foo` neither marks the file dirty nor adds an undo step. This case occurs in practice: a case-insensitive search for `foo` also finds `FOO`, so replacing `foo` with `foo` in `foo FOO` reports one replacement, not two.
+## 正規表現
 
-An empty replacement deletes the matches.
+<a id="regular-expressions"></a>
 
-## Regular expressions
+`alt+r` はファイル内検索バーおよび `ctrl+shift+f` / `ctrl+shift+h` プロンプトの双方で正規表現検索を有効にします。
 
-`alt+r` switches the query to a regular expression, in the find bar and in the `ctrl+shift+f` / `ctrl+shift+h` prompt. The query is kept as typed when the mode changes. A query seeded from a selection is escaped in regex mode, so it still matches the selected text.
+![正規表現モードへ切り替えキャプチャグループを用いて置換する動作](img/regex.svg)
 
-![Toggling regex mode and replacing with capture groups](img/regex.svg)
+正規表現エンジンには入力長に対して線形時間で動作する Rust の [`regex`](https://docs.rs/regex/1/regex/#syntax) crate を使用しているため、特定のパターンで検索がハングすることはありません。JavaScript 正規表現との差異は以下のとおりです。
 
-The syntax is that of the Rust [`regex`](https://docs.rs/regex/1/regex/#syntax) crate, which is close to the JavaScript syntax VS Code uses. Matching takes time linear in the length of the text, so no pattern can make a search hang. The differences from VS Code:
+- 先読み・後読み (`(?=…)`, `(?<!…)`) およびパターン内の後方参照 (`\1`) は非対応であり、構文エラーとして報告されます。
+- `^` と `$` は各行の行頭・行末にマッチします。`.` は改行にマッチしませんが、`\n` を含むパターンは複数行にまたがってマッチします。
+- 長さ 0 の一致はスキップされます。
 
-- Look-around (`(?=…)`, `(?<!…)`) and backreferences (`\1`) are not supported. They are reported as invalid patterns.
-- `^` and `$` match at the start and end of every line. `.` does not match a line break; a pattern containing `\n` matches across lines.
-- Matches of zero length, such as `^` on its own, are skipped.
+正規表現モードでの置換文字列では以下の参照が展開されます（大文字・小文字変換 `\u` / `\L` 等は非対応）。
 
-An invalid pattern shows `Invalid regex` in the bar instead of a count. `enter`, `F3` or a replace command reports the parser's message, which names the problem and its position, in the status bar. A project search with an invalid pattern reports the error without reading any file.
-
-In the replacement, the following references are expanded for each match:
-
-| Reference | Inserts |
+| 記述 | 展開内容 |
 | --- | --- |
-| `$1` … `$99` | The capture group; an empty string if the group did not take part in the match |
-| `$0`, `$&` | The whole match |
-| `$$` | `$` |
-| `\n`, `\t`, `\\` | A line break, a tab, a backslash |
+| `$1` … `$99` | 対応するキャプチャグループ（不参加グループは空文字、存在しないグループ番号はリテラル） |
+| `$0`, `$&` | マッチ全体 |
+| `$$` | リテラルの `$` |
+| `\n`, `\t`, `\\` | 改行、タブ、バックスラッシュ |
 
-A reference to a group the pattern does not have, such as `$3` with two groups, is inserted literally. `$12` refers to group 12 if the pattern has one, and otherwise to group 1 followed by `2`, as in JavaScript. Case-changing references (`\u`, `\U`, `\l`, `\L`) are not supported. In literal mode the replacement is inserted as typed.
+## Workspace 横断一括置換
 
-## Replacing across the workspace
+<a id="replacing-across-the-workspace"></a>
 
-![ctrl+shift+h replacing a term in two files, one of them not open, undone with ctrl+z](img/replace-in-files.svg)
+![ctrl+shift+h で未オープンファイルを含む 2 ファイルを一括置換し ctrl+z で取り消す動作](img/replace-in-files.svg)
 
-`ctrl+shift+h` replaces a term throughout the workspace. It prompts twice, first for the search term and then for the replacement, because deco shows one prompt at a time, whereas VS Code has a search view with two input boxes. The first prompt is the same one `ctrl+shift+f` opens, seeded from the selection or the word under the cursor.
+`ctrl+shift+h` (`workbench.action.replaceInFiles`) は最初に検索クエリ、次に置換文字列を入力する 2 段階プロンプトを開き、workspace 内の全対象ファイルを一括置換します。
 
-| Key | Command |
-| --- | --- |
-| `ctrl+shift+h` | `workbench.action.replaceInFiles` |
-| `ctrl+shift+f` | `workbench.action.findInFiles` |
+- **単一 undo ステップのトランザクション**: LSP rename と同じ [`WorkspaceEdit`](language-servers.md#rename) 基盤で適用され、いずれかの対象タブで 1 回 `ctrl+z` を押すだけで全ファイルの置換が一括で元に戻ります。
+- **ディスクへの直接上書きを行わない安全設計**: 開いていなかった一致ファイルは未保存の変更を持つタブとして開かれ、内容を確認してから `ctrl+k s` で一括保存できます。既に開いて編集中のタブに対してはディスク上の古い内容ではなく現在のバッファ上で一致位置を再計算して置換します。
+- **リモート対応と検索上限通知**: [リモートセッション](remote.md)では接続先マシン上で検索・読み取り・編集が完結します。検索件数上限に達していた場合は未置換の一致が残っている可能性を status bar に明記します。
 
-**The whole replacement is one undoable action.** It is applied through the same [`WorkspaceEdit`](language-servers.md#rename) path as a rename: every file is checked before any file is written, and one `ctrl+z` in any affected file undoes all of it.
+## 検索入力欄のフォーカスと単語境界判定
 
-**Files that are not open are opened, not written.** Nothing is written to disk until you save. The status line reports how many tabs were opened, and `ctrl+k s` saves them. This also makes the operation reviewable, because the opened tabs contain the changes.
+検索バーにフォーカスがある間は `editorTextFocus` が `false`、`textInputFocus` が `true` となるため、`ctrl+v`・`ctrl+a`・`ctrl+c`・`ctrl+x` は背後のドキュメントではなく検索入力欄に対して動作します。
 
-**Matches are found again before they are replaced.** The search identifies which *files* contain matches. The positions of the occurrences are then recomputed in the editor, using the buffer of any file that is open in a tab. This matters for a file edited since the search read it from disk: positions from disk would refer to outdated text, and replacing at them would change the wrong text and then save it over the real file. As a result, the reported count is the number of replacements made, not the number of matches found earlier.
-
-An empty replacement removes every occurrence; this is allowed.
-
-**A search that reached its limit reports it.** Project search is bounded (see [Running commands](commands.md#search-in-files)). The report states that there may be more matches, so a replace-all that did not cover every match is not mistaken for a complete one.
-
-The match options are those of project search, not the find bar; case sensitivity or regex mode set in one does not change the other. In regex mode, each file's replacements expand capture groups against that file's own matches.
-
-In a [remote session](remote.md), the search, reads and edits all go through the connection, so replacements change the files on the remote environment, not files at the same paths on the local machine.
-
-## The find input is a text input
-
-While the find bar has keyboard focus, `editorTextFocus` is false and `textInputFocus` is true. This follows VS Code, where the find box is a text input inside the editor. deco adopts this deliberately, with two consequences:
-
-- `ctrl+v` pastes into the query, not into the file. `ctrl+z` cannot change the document while the bar is open; it is ignored, as are `ctrl+a` and `ctrl+x`, which would otherwise select or cut in the document behind the bar.
-- `tab`, `ctrl+space` and `ctrl+k ctrl+i` do not resolve, because they are bound with `editorTextFocus`. No special handling is needed; the context key has the same meaning as in VS Code.
-
-The query has a caret and at most one selection, which covers the whole query. The query is in that state when `ctrl+f` seeds it from a selection and after `ctrl+a`, so the first typed character replaces the seeded text instead of appending to it, and `ctrl+a` followed by backspace clears the field. `ctrl+c` and `ctrl+x` always act on the whole query. A query longer than the bar scrolls to keep the caret visible. On a terminal too narrow for everything, the count is hidden first, then the toggles, and the query last, because a search term you cannot see cannot be corrected.
-
-## Whole-word matching differs from VS Code, on purpose
-
-VS Code compiles the needle into `\bneedle\b` and therefore uses `\b`'s definition: a *transition* between a word character and a non-word character. With whole-word matching on, searching for `(` therefore matches `f(x)` but not ` ( `. This is a side effect of the regex engine, not intended behaviour.
-
-deco constrains only the ends of the needle that are word characters. For every needle that begins and ends with a word character, which covers typical whole-word searches, the two behave the same. In regex mode the rule applies to the ends of each match: `foo\d` with whole word on finds `foo1` in `(foo1)` but not in `xfoo1`.
+また、単語単位検索 (`alt+w`) において VS Code は検索語を無条件に `\b...\b` で囲むため `(` の検索挙動が不自然になりますが、`deco` は検索語の先頭・末尾が単語構成文字である端のみに単語境界制約を課すため、記号を含む検索でも直感的に一致します。

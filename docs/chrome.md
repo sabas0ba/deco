@@ -1,64 +1,52 @@
-# The side bar and the panel
+# 画面領域 (Chrome)
 
-![ctrl+b and ctrl+j opening the side bar and the panel, and typing still going into the text](img/chrome.svg)
+![ctrl+b と ctrl+j で side bar と panel を開閉しながらテキスト入力を継続する動作](img/chrome.svg)
 
-deco divides its window into three regions: the **editor**, a **side bar** along one edge, and a **panel** along the bottom. `ctrl+b` and `ctrl+j` show and hide the side bar and panel. The commands use VS Code's identifiers.
+`deco` はウィンドウを **エディタ領域**、左右いずれかの端に沿う **side bar**、下端に沿う **panel** の 3 領域に分割します。さらに `ctrl+k z` で周辺領域を一時的に隠す **Zen Mode** と、GPU フロントエンド向けの **ズーム操作**を備えます。
 
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
 | `ctrl+b` | `workbench.action.toggleSidebarVisibility` |
 | `ctrl+j` | `workbench.action.togglePanel` |
-| | `workbench.action.focusSideBar` |
-| | `workbench.action.focusPanel` |
-| | `workbench.action.focusActiveEditorGroup` |
-| | `workbench.action.closeSidebar`, `workbench.action.closePanel` |
+| `ctrl+k z` | `workbench.action.toggleZenMode` |
+| `ctrl+=` / `ctrl+-` / `ctrl+0` | `workbench.action.zoomIn` / `workbench.action.zoomOut` / `workbench.action.zoomReset` |
+| コマンドパレット | `workbench.action.focusSideBar` / `workbench.action.focusPanel` |
+| コマンドパレット | `workbench.action.focusActiveEditorGroup` |
+| コマンドパレット | `workbench.action.closeSidebar` / `workbench.action.closePanel` |
 
-The side bar displays the [file tree](files.md) or [source-control view](git.md), and the panel displays the [integrated terminal](terminal.md) or the [problems view](language-servers.md#the-problems-view). A region with no view displays a label identifying the planned view. This page describes region layout and keyboard focus; feature pages describe the views within those regions.
+side bar には[ファイルツリー](files.md)または [Source Control ビュー](git.md)を表示し、panel には[統合ターミナル](terminal.md)または [Problems ビュー](language-servers.md#the-problems-view)を表示します。
 
-## Where the space comes from
+## レイアウト計算
 
-The frontend supplies the available rectangle, and the session calculates the editor, side-bar and panel rectangles. Rendering and word wrapping use this same layout so text and cursor positions agree.
+フロントエンドがウィンドウ全体のセル寸法を渡し、`Session` がエディタ・side bar・panel の矩形を算出します。折り返しと描画が同一の計算結果を参照するため、テキスト幅とカーソル座標のずれは生じません。
 
-The panel's rows are taken from the bottom before the side bar's columns are taken from the side. The side bar spans the full height beside both the editor and the panel, so the panel has the width of the editor rather than the window. This matches VS Code's layout.
+VS Code と同様に、まず下端から panel の行数を確保し、side bar はエディタと panel の双方の横に全高で配置されます。標準サイズは side bar が 30 列、panel が 10 行です。ウィンドウが狭い場合は各領域を縮小し、最小エディタ領域を確保できない場合は一時的に描画を省略して `no room for the side bar in this window` と通知します（表示フラグ自体は保持されるため、ウィンドウを広げると自動的に再表示されます）。
 
-The side bar requests 30 columns and the panel requests 10 rows. In smaller windows, each region shrinks or is omitted if its minimum size cannot fit. The layout preserves a minimum editor size and limits each region to at most half the available dimension.
+## Zen Mode とズーム
 
-A region that does not fit is **not the same as one that is hidden**. The requested visibility is kept, and deco reports that the window is too small:
+`ctrl+k z` (`workbench.action.toggleZenMode`) は現在の side bar および panel の表示状態を記憶したうえで両領域を閉じ、エディタ領域に集中できる画面に切り替えます（`inZenMode` コンテキストキーが `true` になります）。もう一度 `ctrl+k z` を実行すると、Zen Mode に入る前の side bar・panel 表示状態を復元します。
 
-```text
-no room for the side bar in this window
-```
+`ctrl+=` (`zoomIn`)、`ctrl+-` (`zoomOut`)、`ctrl+0` (`zoomReset`) はセッションのズーム段階（`-8`〜`+12`）を変更します。GPU フロントエンド (`--frontend gui`) では 1 段階あたり `1.1` 倍の比率でフォントサイズと行高をスケーリングし、ウィンドウ内に収まるセル行列数を自動再計算します。TUI フロントエンドでは文字サイズを端末エミュレータ側が管理するため、ズーム段階の通知のみを行います。
 
-When the window becomes large enough, the region appears without another keypress.
+## キーボードフォーカスとコンテキストキー
 
-## Where the keyboard is
+領域の表示状態とキーボードフォーカスは分離されています。たとえば `ctrl+b` は side bar を表示・非表示にしますが、フォーカスはエディタに残ります。`when` 句で使用できるコンテキストキーは VS Code と同一です。
 
-Focus is stored in the session, so the keymap can route keys as VS Code does. The context keys use VS Code's names:
-
-| Key | Means |
+| コンテキストキー | 意味 |
 | --- | --- |
-| `sideBarVisible`, `panelVisible` | the region is on screen |
-| `sideBarFocus`, `panelFocus` | it has the keyboard |
-| `editorTextFocus`, `editorFocus`, `textInputFocus` | the **text** has it — false while a region does |
+| `sideBarVisible`, `panelVisible` | 該当領域が画面上に表示されている |
+| `sideBarFocus`, `panelFocus` | 該当領域がキーボードフォーカスを持っている |
+| `inZenMode` | Zen Mode が有効である |
+| `editorTextFocus`, `editorFocus`, `textInputFocus` | エディタ本文がキーボードフォーカスを持っている |
 
-Visibility and keyboard focus are separate. `ctrl+b` shows the side bar while retaining editor focus. The animation above demonstrates typing into the document with both regions open.
+side bar や panel にフォーカスがある間、文字入力・カーソル移動・undo・クリップボード操作が背後のドキュメントを書き換えることはありません。フォーカスを持つ領域を非表示にした場合や `workbench.action.focusActiveEditorGroup` を実行した場合は、フォーカスがエディタ本文へ戻ります。
 
-While a region has keyboard focus, text commands such as typing, motion, undo and clipboard operations do not change the document. The check is in the commands rather than in a `when` clause on each binding, because unbound printable keys are inserted by a fallback that does not use the keymap. The text caret is hidden while another region has keyboard focus.
+## 設定と両フロントエンドの共通描画
 
-`workbench.action.focusActiveEditorGroup` returns focus to the editor. Hiding a region that has focus also returns focus to the editor.
+`workbench.sideBar.location` で side bar の配置を `"left"`（既定）または `"right"` に切り替えられます。
 
-## Settings
+TUI と GUI は同一の `Frame` を描画します。TUI レンダラが各領域を色付きセルグリッドとして構築し、GUI フロントエンドが指定フォントのメトリクスに従って背景矩形・テキストラン・`editor.cursorStyle` に応じたキャレットをピクセル座標へ配置します。全角文字や絵文字など 2 列幅のクラスタは単独ランとして座標指定されるため、後続カラムの整列が崩れません。
 
-`workbench.sideBar.location` has the same meaning as in VS Code: `"left"` (the default) or `"right"`. It applies to the window and ignores per-language overrides, so switching between documents does not move the side bar.
+## 現在の制約
 
-There is no setting for the width. VS Code has no such setting either; it stores a width set by dragging. deco [writes no files](configuration.md) in which to store one.
-
-## Both frontends
-
-Both frontends draw the same frame. The terminal frontend's renderer lays out the regions as rows of coloured cells, and the GPU frontend places those cells on a grid of its font's measurements: each background that differs from the editor's is a rectangle, each run of text is shaped at its column, and a character two columns wide is placed on its own so the text after it stays in its column. The caret, which the terminal draws itself, is drawn by the GPU frontend in `editor.cursorStyle`, and as a block in the terminal panel.
-
-## Not built yet
-
-The panel has two views, the [terminal](terminal.md) and the [problems view](language-servers.md#the-problems-view). The output view is not implemented, and the panel has no tabs for choosing a view: each view's own key selects it. See the [roadmap](roadmap.md) for planned panel features.
-
-A region cannot be resized or dragged to the other side. The setting is the only way to move the side bar. Persisting resized dimensions would also require storage for view state.
+- panel 内の Output ビュー、およびマウスドラッグによる境界線のリサイズや領域移動は未実装です。

@@ -1,202 +1,85 @@
-# Roadmap
+# ロードマップ
 
-> **Status:** this page describes planned features, their prerequisites and proposed implementation steps. Sections also identify completed prerequisites and link to their documentation. No delivery dates are specified.
+本ページでは、VS Code と比較して `deco` にまだ実装されていない機能、前提条件、および段階的な実装計画を記載します。
 
-Most of this page covers features that VS Code already has. The last part, [Beyond VS Code](#beyond-vs-code), covers features proposed for deco's native architecture.
+## 完了済み機能と未実装機能の整理
 
-## Where deco stands against VS Code
+設定・keybindings・カラー theme の互換読み込み、rope ベースの編集、タブと画面分割、検索・正規表現・workspace 横断置換、23 言語のシンタックスハイライト、主要 LSP 機能、ユーザースニペットと Tab 補完、Zen Mode と GUI ズーム、設定ホットリロード、Git の個別・一括 stage / unstage / 確認付き discard (`git.cleanAll`) / commit / ローカル branch 切替、統合ターミナル、4 層隔離の拡張機能ホストと `chat.disableAIFeatures`、および SSH / コンテナ / WSL リモート編集は実装済みです（互換性一覧は[トップレベル README](https://github.com/sabas0ba/deco#vs-code-互換性一覧) を参照）。
 
-Implemented features are documented, with animations, on the other pages of this site. The [top-level README](https://github.com/sabas0ba/deco#readme) contains the authoritative compatibility table. In summary: configuration, keybindings and themes are read with VS Code's meaning; editing, tabs, splits, find and replace, quick open, the command palette, workspace-wide search, syntax highlighting and the listed language-server features work; extensions run in a sandboxed host; remote sessions can open, edit and save files.
+主な未実装機能と依存関係は以下のとおりです。
 
-Features that VS Code has and deco does not, with their prerequisites:
-
-| Missing | Depends on |
+| 未実装項目 | 前提条件・課題 |
 | --- | --- |
-| Git — push/pull ([the rest is built](git.md)) | a decision on how credentials are asked for |
-| Integrated terminal — tabs and splits for several terminals ([the rest is built](terminal.md)) | nothing |
-| Task runner (`tasks.json`, `ctrl+shift+b`) | the terminal (built), to execute tasks |
-| Test runner | the task runner, and later the extension host |
-| Self-update | nothing — `cargo xtask dist` already builds what it would install |
-| AI features — inline completions, chat, agent mode, MCP (`chat.disableAIFeatures`) | the extension host, ghost text, and the panel; agents additionally on `WorkspaceEdit` and the terminal; the disable setting has no prerequisites and is planned first |
-| Debugging (DAP) | the panel; by far the largest item here |
+| Git — `push` / `pull` / `fetch`（ローカル操作は[実装済み](git.md)） | 認証情報プロンプトを安全に扱う方式の策定 |
+| 統合ターミナル — 複数ターミナルのタブ表示と横並び分割（切り替えは[実装済み](terminal.md)） | 追加依存なし |
+| タスクランナー (`tasks.json`, `ctrl+shift+b`) | 実装済みの統合ターミナルと診断ストアを利用 |
+| テストランナー | タスクランナー、および第 2 段階として拡張機能ホストの `vscode.tests` API |
+| 自己更新 (`deco --update`) | `cargo xtask dist` が生成する配布アーカイブと `SHA256SUMS` を利用 |
+| AI 拡張 API — ghost text 描画、補完・チャットビュー（無効化設定 `chat.disableAIFeatures` は[実装済み](extensions.md)） | 拡張機能ホスト API、ghost text レンダラ、panel / side bar ビュー |
+| デバッガ (Debug Adapter Protocol / `launch.json`) | panel ビュー群・ブレークポイント UI（最大規模の項目） |
+| 同一プロセス内での複数 workspace 切り替え (`openFolder`, `deco.workspaces.*`) | `Session` への可変 workspace ルート統合 |
 
-These dependencies determine the order of the sections below. The remaining shared work is **implementing extension-host APIs**. The layout regions and `WorkspaceEdit` are already implemented. The **[side bar and panel](chrome.md)** provide regions for the file tree, source-control view and terminal. **`WorkspaceEdit`** ([below](#the-gaps-behind-the-features)) is already used by rename, code actions and workspace-wide replace, and is intended for an agent's turn. The file tree's create, rename and delete use a separate file operation type, because a `WorkspaceEdit` describes edits within files; see [The file tree](files.md).
+実装にあたっては既存コードベースと同じ 2 原則を維持します。
 
-Two rules from the existing implementation apply to every section below:
+1. **VS Code 識別子の厳密な維持**: VS Code に存在するコマンド・設定・コンテキストキーには `deco.*` の別名を作らず同一の識別子を使用する。
+2. **未実装キーの明示通知**: 既定キーマップ上の未実装コマンドは無反応にせず、どの機能が未実装かを status bar に報告する。
 
-- **VS Code's identifiers, exactly.** The commands are `git.stage` and `workbench.action.terminal.toggleTerminal`, and the settings are `git.enabled` and `terminal.integrated.defaultProfile.linux`. deco does not add a `deco.*` synonym for anything VS Code already names, so an existing `keybindings.json` keeps its meaning.
-- **A key whose feature is missing reports it.** `ctrl+k z` is bound and reports that Zen Mode is not implemented; a test over the default keymap checks that unimplemented commands report an error. Once the feature is implemented, the command performs the operation; for example, `ctrl+b` and `ctrl+j` now toggle the side bar and panel.
+## Git（ネットワーク操作）
 
-## Git
+ローカルリポジトリおよびリモートセッション上での status・gutter 差分・side-by-side diff・stage / unstage (`git.unstageAll` 含む)・確認付き discard (`git.clean` / `git.cleanAll`)・commit・ローカル branch 切替は完了しています。残る `push`、`pull`、`fetch` は SSH 鍵パスフレーズや HTTPS トークン等の認証プロンプト設計を定めた後に実装します。
 
-**Built.** The status bar shows the branch and the changes relative to it, the gutter marks changed lines, a source-control view stages, unstages, discards and commits, and a local-branch picker switches branches after a checkout preflight. Git has [a page of its own](git.md); this section covers what remains.
+## 統合ターミナルのタブ・分割表示
 
-**What VS Code has that deco still does not.**
+`deco-term` による複数シェルインスタンスの保持と `ctrl+pagedown` / `ctrl+pageup` 切り替え、およびリモート PTY 中継は完了しています。残作業は panel ヘッダでのタブ一覧描画と横並び分割レイアウトの追加です。
 
-- **Discard all.** One file at a time is built, with a typed confirmation; discarding every change at once needs a confirmation that lists what would be lost.
-- **Push, pull, fetch.** These need credentials, and deco would have to be trusted to handle credential prompts. Credential handling needs to be specified before these commands are implemented.
-**Steps.**
+## タスクランナー (`tasks.json`)
 
-1. Discard changes, with confirmation that identifies affected files and explains whether recovery is possible. Built for one file; discard all remains.
-2. Push, pull and fetch, after credential prompting is implemented.
+1. `deco-config` の既存 JSONC パーサで `.vscode/tasks.json`（`shell` / `process` 種別、`group.kind == "build"`）を読み込み、`workbench.action.tasks.build` (`ctrl+shift+b`) および `workbench.action.tasks.runTask` としてコマンドパレットに公開する。
+2. 統合ターミナル上でタスクを実行し、終了ステータスを status bar に表示する。
+3. `$rustc` や `$tsc` などの標準 problem matcher を実装し、コンパイルエラーを LSP と同じ診断パイプライン・Problems ビューに統合する。
+4. `${workspaceFolder}` 等の変数をセッション状態から展開する。
 
-## The integrated terminal
+## テストランナー
 
-**What VS Code has.** Terminals in the panel, ``ctrl+` `` to toggle, profiles, and the `terminal.integrated.*` settings family.
+1. **第 1 段階**: タスクランナー上の `group.kind == "test"` タスクとしてテストを実行する。
+2. **第 2 段階**: 拡張機能ホストの `vscode` API shim に capability broker 管理下の `vscode.tests` API を追加し、side bar の Testing ビューと gutter 結果表示を接続する。
 
-**Built.** ``ctrl+` `` runs the user's shell in the panel in the terminal frontend, with profiles read from user settings, keys routed as VS Code routes them, scrolling through the history, bracketed paste, and the theme's terminal colours. See [The integrated terminal](terminal.md). The VT parser, the screen model and the pseudo-terminal are deco's own code in `deco-term`; the pseudo-terminal goes through `libc` and `windows-sys`, which were already dependencies, so the feature added no crate.
+## 自己更新 (`deco --update`)
 
-**What remains.**
+自動バックグラウンド更新は行わず、明示的な `deco --update`（および確認のみの `--update --check-only`）実行時のみ GitHub Releases の最新タグを確認し、`SHA256SUMS` を検証したうえで同一ディレクトリへのステージングとアトミック置換を行います。Nix やシステムパッケージマネージャ管理下の読み取り専用パスに配置されている場合は直接書き換えを拒否し、パッケージマネージャ側の更新手順を案内します。
 
-1. Tabs and splits in the panel for several terminals, which are built but shown one at a time.
+## AI 機能とエージェント連携
 
-Remote shells are built: in a remote session the shell runs on the remote machine; see [The integrated terminal](terminal.md#in-a-remote-session).
+<a id="agent-integration"></a>
 
-## The task runner
+コア本体には特定の AI ベンダ実装を組み込まず、拡張機能と capability broker を通じたオプトイン構成とします。
 
-**What VS Code has.** `tasks.json` (build tasks, `ctrl+shift+b` =
-`workbench.action.tasks.build`, `workbench.action.tasks.runTask` from the
-palette), problem matchers that turn output into diagnostics.
+- **実装済み**: `chat.disableAIFeatures` 設定およびマニフェスト上の AI 宣言 (`deco.ai` / VS Code AI contributions) 判定によるコマンド非表示と起動遮断。また、統合ターミナル上での外部 CLI エージェント実行と、1 秒間隔の外部ファイル変更検知・自動リロードおよび Git gutter 差分表示は既に動作します。
+- **今後の段階**:
+  1. TUI / GUI 共通の ghost text（インライン候補）描画
+  2. capability broker 経由の `InlineCompletionItemProvider` およびネットワーク接続先ホスト (`{"capability": "network", "host": "..."}`) の明示許可
+  3. セッション単位の権限付与・監査ログ、[`WorkspaceEdit`](#the-gaps-behind-the-features) を用いた単一 undo 可能なエージェント編集適用、および各サーバ・ツールを capability として管理するローカル stdio MCP 連携
 
-**What deco has.** Nothing, including the bindings.
+## デバッガ (DAP)
 
-**The plan.** Read `.vscode/tasks.json`, the file users already have, with `deco-config`'s existing JSONC reader. A task runs in the integrated terminal, which is why this section follows the terminal section, and its exit status is shown in the status bar. Problem matchers follow: the named matchers (`$rustc`, `$tsc`) map output lines into the same diagnostics pipeline that LSP uses, so a compile error from a task is underlined in the same way as a language-server diagnostic.
+Debug Adapter Protocol (DAP) は `deco-lsp` と同じ `Content-Length` フレーミングと stdio サブプロセス監視パターンを再利用できる一方、gutter ブレークポイント、停止行オーバーレイ、変数・ウォッチ・デバッグコンソール等の UI 要素が多いため、上記の項目群の後に着手します。
 
-**Steps.**
+## ネイティブ構成を活かした複数 Workspace 切り替え
 
-1. Parse `tasks.json` (`shell` and `process` types, `group.kind == "build"`);
-   list tasks in the palette under their VS Code command names.
-2. Run in a terminal; report exit status.
-3. The common problem matchers, into `deco-lsp`'s diagnostics store.
-4. `${workspaceFolder}` and related variables, resolved against the session.
+<a id="beyond-vs-code"></a>
+<a id="several-workspaces-switched-between"></a>
 
-## The test runner
+VS Code で複数プロジェクトを並行編集する場合はウィンドウごとに Electron プロセスを起動する必要がありますが、`deco` は軽量な単一ネイティブプロセスであるため、同一プロセス内で複数の workspace（ルートパス、スコープ設定、タブ集合）を保持して瞬時に切り替える計画です。
 
-**What VS Code has.** A testing view fed by extensions through the
-`vscode.tests` API; run/debug at the test, file and suite level; results inline
-in the gutter.
+1. 現在フロントエンドの `Driver` が保持している workspace ルートを `Session` へ移し、`workbench.action.files.openFolder` による動的ルート変更（ツリー・Quick Open・LSP の再アタッチ）を実装する。
+2. タブ管理と同じ zipper 構造で複数 workspace を保持し、`deco.workspaces.switch` と side bar 一覧から切り替え可能にする（既定ではアクティブな workspace の LSP サーバのみを稼働させ、メモリと CPU 消費を抑える）。
 
-**What deco has.** Nothing. (deco's *own* test suite is documented in
-[Testing](testing.md); this chapter is about running *your* tests.)
+## 完了済みの共通基盤
 
-**The plan.** Two stages. First, tests run as tasks: a `group.kind == "test"` task is bound to VS Code's test-task command and run in the terminal. This reuses the task runner's UI. Second, a testing view once the extension host supports it. In VS Code, extensions *discover* tests, and deco will run those extensions instead of hardcoding one runner per language. The full feature therefore depends on the extension-host work described below, and the mediated API it needs (`tests.*`) requires an entry in the capability table, as `readFile` has.
+<a id="the-gaps-behind-the-features"></a>
 
-**Steps.**
+上記の機能群の前提となっていた 3 つの基盤はすべて実装完了しています。
 
-1. Test-group tasks through the task runner.
-2. The `vscode.tests` API in the host shim, brokered like the rest.
-3. A side-bar testing view rendering what extensions report; run through tasks,
-   results to gutter marks.
-
-## Self-update
-
-**What VS Code has.** Background download and install, `update.mode` to turn it
-off.
-
-**What deco has.** `cargo xtask dist` builds the release archive and writes its
-`.sha256` beside it; the release workflow publishes both for seven targets. No
-updater.
-
-**The plan.** `deco --update`: query GitHub Releases for the latest tag, compare versions, download the archive for this target, verify the checksum, and replace the running binary atomically (write beside it, then rename over it). Windows needs special rename handling, which `cargo xtask cross`'s Wine run exists to test. Update checks would run only on explicit request. The proposed implementation would support `update.mode` values `none` and `manual`, and display release information only after a requested check. A package-manager install, where the user should not replace the binary directly, is detected and refused with a message naming the correct command.
-
-**Steps.**
-
-1. Version check against the Releases API; `--update --check-only` prints and
-   exits.
-2. Download, verify against the published `.sha256`, stage beside the binary.
-3. Atomic replace, per platform, with tests where tests can run (Wine covers
-   the Windows path under `ci:full` and `workflow_dispatch`).
-4. The read-only-install detection and its refusal message.
-
-## AI features
-
-**What VS Code has.** Copilot integrated into the core rather than shipped separately: inline completions as ghost text, a chat view, and an agent mode that edits files. For users who want none of these, the single setting `chat.disableAIFeatures` hides all of them.
-
-**What deco has.** No AI integration is implemented. The proposed features would be optional and require an extension.
-
-**The plan.** Provide AI features through **extensions** using capability checks for supported file, process and network operations. The required extension APIs and policy controls described below still need implementation.
-
-- **Disable declared AI integrations before activation.** The proposed `chat.disableAIFeatures: true` setting would block extensions that declare AI features and hide their UI. This requires a manifest declaration and activation checks; it would not identify undeclared AI use by arbitrary extension code.
-- **Using AI is an explicit grant, not a default.** An AI extension declares the host it connects to, for example `{"capability": "network", "host": "api.anthropic.com"}`. The declaration is visible before anything runs and is decided under `extensions.permissions.default` like every other capability. A local model uses the same declaration with a loopback host, such as Ollama on `localhost`. The manifest therefore shows whether your code is sent to a vendor or stays on the local machine.
-- **Use the editor's rendering and extension APIs.** Inline completions would require ghost-text rendering; chat would use a side-bar or panel view. Both would receive data through brokered extension APIs such as `InlineCompletionItemProvider` and the chat participant API.
-
-**Steps.**
-
-1. Implement `chat.disableAIFeatures` and reject activation of extensions whose manifests declare AI features while it is enabled.
-2. Ghost-text rendering in both frontends, as its own feature.
-3. `InlineCompletionItemProvider` through the host shim, brokered like the
-   rest.
-4. A chat view in the side bar or panel, after the activation and completion APIs.
-
-### Agent integration
-
-**Agent integration** would allow a model to edit multiple files and invoke tools. It requires separate support for edit review, process execution, permissions and MCP (Model Context Protocol), beyond completion and chat APIs. External CLI agents can already run in the integrated terminal.
-
-- **Check tool calls through the capability broker.** File access would use resolved path scopes; process and network access would require their own declarations and policy decisions. Agent integration also needs session-scoped grants, revocation and an audit trail. These controls and the currently unsupported operations must be implemented before enabling agent tools.
-- **An agent's edits arrive as a `WorkspaceEdit`.** The multi-file, undoable edit used by rename is also the right unit for an agent's changes: applied atomically, reviewable as a diff before or after, and undone as **one step**, so `ctrl+z` recovers from a bad agent turn. This is the main reason `WorkspaceEdit` is treated as a foundation rather than a feature.
-- **Add MCP server and tool permissions.** Initial support would target local JSON-RPC servers over stdio, with process supervision similar to `deco-lsp`. The proposed `mcp.json` integration would require permission to start each server and separate grants for its tools before offering them to the model.
-- **External CLI agents are integrated through the terminal, not an API.** Users already run Claude Code and similar tools beside their editor. The integrated terminal provides the initial integration: the agent runs there, and the editor detects what it changed. Files reload cleanly (built: open files are checked once a second, a clean document takes the new text as one undo step, and a document with unsaved changes asks before saving over it — see [Tabs](tabs.md#files-changed-by-other-programs)), and the git gutter shows the agent's changes. Deeper integration, where the agent controls the editor, would use the same mediated API as extensions and nothing more.
-
-**Steps (agents).**
-
-1. Session-scoped grants and an activity log in the broker: the permission UX for high-volume callers, built before any agent uses it.
-2. Agent edits as `WorkspaceEdit`s: atomic apply, one-step undo, a diff view
-   of what a turn changed.
-3. MCP: supervise `mcp.json` servers with the `deco-lsp` supervisor pattern,
-   represent each tool as a capability requiring permission.
-4. Terminal-first support for external CLI agents: external-change reload and
-   gutter diffs are the integration.
-5. Agent mode in the chat view, last, gated by `chat.agent.enabled` and
-   inside `chat.disableAIFeatures` like everything else in this chapter.
-
-## Debugging
-
-**What VS Code has.** The Debug Adapter Protocol: breakpoints, stepping,
-variables, the debug console, `launch.json`, `F5`.
-
-**What deco has.** Nothing, and no near-term plan. This section records that status explicitly. DAP suits deco's architecture: it is a JSON protocol over stdio to a separate adapter process, structurally similar to `deco-lsp` and using the same framing, and `launch.json` already parses with the JSONC reader. The cost is the UI: breakpoints in the gutter, a stopped-state overlay, variables and watch views, and a debug console, each requiring its own editor view. Debugging is deliberately last. Every item above is smaller and more requested, and much of it is UI that debugging will build on.
-
-**Steps, when it is begun.**
-
-1. `deco-dap`: framing (shared with `deco-lsp`), lifecycle and capabilities, reusing the supervisor pattern for the third time.
-2. Breakpoints as a session concept, gutter-rendered, sent on attach.
-3. Launch/attach from `launch.json`; stop/continue/step with a stopped-line
-   marker.
-4. Variables and console views in the panel.
-
-## Beyond VS Code
-
-This section describes proposed features that use deco's native architecture. Where no corresponding VS Code identifier exists, these features use the `deco.*` namespace.
-
-### Several workspaces, switched between
-
-**What VS Code does instead.** One folder per window. Multi-root workspaces (`.code-workspace`, `folders: []`) put several folders in *one* window, which is different: the folders share one settings resolution, one search and one set of language servers. Working on two projects requires two windows, and each window is an Electron process, so keeping several open has a significant memory cost. `workbench.action.switchWindow` is the closest equivalent.
-
-**What deco has.** One root, fixed at launch. It is stored in `deco-tui::Driver::started_with`, derived from the file deco was started with, and never changes; the core has no concept of a workspace root. This is why `workbench.action.files.openFolder` is on the pending list: the file walk, search and language servers all depend on the root.
-
-One part already exists: `deco-config`'s `Scope::Folder` is part of the settings layers, documented as *"a specific folder of a multi-root workspace"*, but nothing uses it yet.
-
-**The plan.** A workspace consists of a root, the settings layers that root resolves (`Workspace` and `Folder` scope), and a set of tabs. Tabs are already stored as a zipper in the session, so a list of workspaces uses the same structure one level up. Switching replaces the tab set, re-resolves the settings, and re-roots quick open and search.
-
-The root must first move into the session. It is currently held by a frontend, but switching must happen where the tabs, settings and context keys are. The same step implements `openFolder`, so both are one piece of work.
-
-**Workspace resources.** Each workspace retains its text buffers and may need its own language-server processes. The proposed default keeps tabs loaded and runs servers only for the active workspace. Retained buffers still consume memory; the total cost needs measurement. A separate setting would keep servers running for inactive workspaces, with the measured resource cost documented.
-
-**Identifiers.** `workbench.action.openRecent` keeps its name and meaning, as does the `.code-workspace` format if deco reads it. VS Code cannot *switch between workspaces loaded in the same process* and has no name for it, so this uses `deco.workspaces.*`. This is the one case where a new name is appropriate rather than a synonym.
-
-**Steps.**
-
-1. The root moves into `Session`, and `openFolder` changes it: re-walk, re-search,
-   re-root the language servers. One root still, but a mutable one.
-2. Several roots held at once, each with its own tabs and settings resolution;
-   `deco.workspaces.switch` moves between them, and the status bar says which.
-3. A workspace list in the side bar for selecting the active workspace.
-4. Servers for the active workspace only, with a setting to keep servers for other workspaces running, and its cost documented.
-
-## The gaps behind the features
-
-Three smaller items blocked or limited the sections above and were done first. All three are now built; they stay listed here because the plans above refer to them.
-
-- **~~`WorkspaceEdit`~~ — built.** A plan of per-document edits, validated against document versions before any write, applied all-or-nothing, and undone as one step; files no tab holds are opened rather than written. LSP rename (`F2`) is its first user and is documented in [Language servers](language-servers.md#rename), and [code actions](language-servers.md#code-actions) (`ctrl+.`) and [replace across the workspace](find-and-replace.md#replacing-across-the-workspace) (`ctrl+shift+h`) followed it. The mechanism is complete. The file tree's create, rename and delete do not use it, because they change files rather than text within files; see [The file tree](files.md). An agent's turn has the same structure as a `WorkspaceEdit`; see [Agent integration](#agent-integration).
-- **~~Regular-expression search~~ — built.** `alt+r` switches the find bar and project search to the `regex` crate, which was already a dependency of `deco-keymap`, so no crate was added. Invalid patterns are reported, replacements expand capture groups, and remote search passes the option to the server. Look-around, backreferences and case-changing replacement references remain unsupported; see [Find and replace](find-and-replace.md#regular-expressions).
-- **~~Full snippet support~~ — built.** [Snippets](snippets.md) implement the whole LSP syntax: tab stops, repeated indices edited together, nested fields, choices, transforms and VS Code's variables. `snippetSupport: true` is declared to servers. User snippet files in VS Code's format are offered in the completion list and through `Insert Snippet`.
+- **`WorkspaceEdit`（実装済み）**: バージョン検証・原子的適用・未オープンファイルのタブ展開・全対象ファイルをまたぐ単一 `ctrl+z` undo を備え、LSP rename (`F2`)、code action (`ctrl+.`)、workspace 横断置換 (`ctrl+shift+h`) で稼働しています。
+- **正規表現検索・置換（実装済み）**: `alt+r` による線形時間正規表現検索とキャプチャグループ展開がファイル内検索・workspace 全文検索・リモート検索で稼働しています。
+- **完全な LSP / VS Code スニペット対応（実装済み）**: タブストップ、ミラー編集、ネスト、選択肢、正規表現変換、全 VS Code 変数、ユーザースニペットファイル、および `editor.tabCompletion` による `Tab` 展開が稼働しています。

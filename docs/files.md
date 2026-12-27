@@ -1,131 +1,56 @@
-# The file tree
+# ファイルツリー
 
-![Opening the side bar, walking into src/parse, and opening a file with enter](img/file-tree.svg)
+![side bar を開き、src/parse を展開して enter でファイルを開く動作](img/file-tree.svg)
 
-The workspace tree is shown in the [side bar](chrome.md). `ctrl+b` shows it, `ctrl+shift+e` moves keyboard focus to it, and the arrow keys navigate it.
+workspace のディレクトリツリーは [side bar](chrome.md) 内に表示されます。`ctrl+b` で表示を切り替え、`ctrl+shift+e` でキーボードフォーカスをツリーへ移します。`deco --workspace <DIR>` でディレクトリのみを指定して起動した場合も、そのディレクトリをルートとして開きます。
 
-| Key | Command |
-| --- | --- |
-| `ctrl+b` | `workbench.action.toggleSidebarVisibility` |
-| `ctrl+shift+e` | `workbench.files.action.focusFilesExplorer` |
-| `↑` `↓` | `list.focusUp`, `list.focusDown` |
-| `→` | `list.expand` — opens a folder, or steps into one already open |
-| `←` | `list.collapse` — closes a folder, or goes up to the one above |
-| `home` `end` | `list.focusFirst`, `list.focusLast` |
-| `enter` | `list.select` — opens a file, toggles a folder |
-| `space` | `filesExplorer.openFilePreserveFocus` — opens a file and keeps the keyboard in the tree |
-| `escape` | `workbench.action.focusActiveEditorGroup` |
-| `ctrl+n` | `explorer.newFile` |
-| `ctrl+shift+n` | `explorer.newFolder` |
-| `F2` | `renameFile` |
-| `delete` | `deleteFile` |
-| `ctrl+z` | `undo` — the tree's own, not the text's |
-| | `revealInExplorer` — opens the tree onto the file being edited |
+| キー | コマンド | 動作 |
+| --- | --- | --- |
+| `ctrl+b` | `workbench.action.toggleSidebarVisibility` | side bar の表示切り替え |
+| `ctrl+shift+e` | `workbench.files.action.focusFilesExplorer` | ファイルツリーを表示してフォーカス |
+| `↑` / `↓` | `list.focusUp` / `list.focusDown` | 選択行の上下移動 |
+| `→` | `list.expand` | フォルダを展開、展開済みなら子要素へ移動 |
+| `←` | `list.collapse` | フォルダを折りたたむ、または親フォルダへ移動 |
+| `home` / `end` | `list.focusFirst` / `list.focusLast` | 先頭・末尾行へ移動 |
+| `enter` | `list.select` | ファイルを開いてエディタへフォーカス移動（フォルダは開閉） |
+| `space` | `filesExplorer.openFilePreserveFocus` | フォーカスをツリーに残したまま preview 表示 |
+| `escape` | `workbench.action.focusActiveEditorGroup` | エディタ本文へフォーカスを戻す |
+| `ctrl+n` | `explorer.newFile` | 新規ファイル作成 |
+| `ctrl+shift+n` | `explorer.newFolder` | 新規フォルダ作成 |
+| `F2` | `renameFile` | ファイルまたはフォルダの改名 |
+| `delete` | `deleteFile` | ファイルまたはフォルダの削除（要 `y` 確認） |
+| `ctrl+z` | `undo` | ツリー操作専用の undo |
+| コマンドパレット | `revealInExplorer` | 現在編集中のファイルをツリー上で展開・選択 |
 
-`→` and `←` each have two actions, as in VS Code's explorer. Right expands the selected folder, or moves into it if it is already expanded. Left collapses the folder, or moves to the parent when the selection is a file or a collapsed folder.
+ツリーから `enter`・`space`・シングルクリックで開いたファイルは既定で [preview タブ](tabs.md#previews)として開くため、`↓` と `space` でタブを増やさずに複数ファイルを順に見渡せます。ダブルクリックでは通常の固定タブとして開き、フォーカスもエディタへ移ります。
 
-**Enter moves focus to the editor.** Opening a file moves keyboard focus into the editor, so you can type without another keystroke. The animation types `// ` immediately after `enter` to show this. Enter on a *folder* opens it and keeps focus in the tree.
+## 大規模 workspace での計算量
 
-**`space` opens a file and stays in the tree.** Files opened from the tree are [previews](tabs.md#previews), so walking the tree with `↓` and `space` shows one file after another in a single tab rather than opening a tab for each.
+workspace を開く際の初期読み取りはルート直下の `read_dir` 1 回のみです。サブディレクトリは実際に展開された時点で初めて読み取られるため、走査コストは workspace 全体のファイル数ではなく展開済みの表示行数にのみ比例します。`revealInExplorer` も対象ファイルに至る親ディレクトリだけを 1 階層ずつ読み取ります。
 
-## What it costs to open a big workspace
+`files.exclude` の glob パターンおよび固定除外ディレクトリ（`.git`、`node_modules`、`target` など）は Quick Open (`ctrl+p`) と共通の規則で除外されます。また、コア層 (`deco-editor`) はファイルシステムを直接触らずフロントエンドにディレクトリ一覧を要求する設計のため、ローカルの `std::fs` でも[リモート接続](remote.md)の `fs.dir` でも同一のモデルで動作します。
 
-Opening the workspace costs one `read_dir`. A directory is read only when it is first expanded, so the cost depends on the tree's **visible rows**, not on the workspace size. The lexer, wrapping and drawing follow the same window-bounded rule. A folder with ten thousand files is one row until you expand it.
+## ファイル・フォルダの作成・改名・削除
 
-For the same reason, the tree reads one level at a time when revealing a file. `revealInExplorer` on `src/parse/lexer.rs` reads `src`, then `src/parse`, and selects the row when it exists. No other directories are read.
+![新規ファイル作成、入力、改名、およびツリー undo の動作](img/file-mutations.svg)
 
-`files.exclude` hides the same entries here as in `ctrl+p`, and the same fixed skips apply, so `.git`, `node_modules`, `target` and similar directories never appear. The setting has one meaning in both places.
+`sideBarFocus` コンテキストキーにより、ツリーにフォーカスがある間は `ctrl+n` がファイル作成、`F2` がファイル改名、`delete` がファイル削除、`ctrl+z` がツリー操作の undo として動作します。
 
-## Where the reading happens
+- **新規作成 (`ctrl+n` / `ctrl+shift+n`)**: 選択中フォルダ内（ファイル選択時はその親ディレクトリ）に作成します。新規ファイルは直ちにエディタで開かれて入力可能になります。
+- **改名 (`F2`)**: 開いているファイルやディレクトリを改名すると、対応するすべてのタブのパス、拡張子に応じた言語設定、LSP 接続先も自動的に追従し、未保存テキストと編集 undo 履歴は維持されます。大文字・小文字のみの変更もケース非依存ファイルシステム上で正しく処理されます。
+- **削除 (`delete`)**: ゴミ箱移動 (`files.enableTrash`) を行わず直接削除するため、`delete lexer.rs? this cannot be undone` のプロンプトに対して明示的に `y` を入力して `enter` を押した場合のみ実行します（空のまま `enter` を押しても削除されません）。開いているファイルを削除した場合、タブを勝手に閉じずパスを切り離した未保存バッファとして残すため、内容を別名保存できます。
 
-The tree does not read the filesystem. `deco-editor`'s `Explorer` stores the directory contents it has received and requests missing ones; the frontend provides them using `std::fs`. The core contains no `read_dir`, so the editing code, including this tree, can be tested without a filesystem.
+### ツリー専用の undo と安全性検査
 
-The same design lets the tree work on a **remote** workspace: the request is answered over the connection instead, and the model is unchanged. A remote directory is read with `fs.dir`, one directory at a time, which reports each entry's kind, so an empty folder is shown. With an older remote deco that lacks it, a directory's contents are derived from the whole-workspace file listing, which cannot show empty folders.
+ツリー上の `ctrl+z` はテキスト編集の undo とは独立したスタックを持ち、作成と改名を逆操作で取り消します。
 
-## Changing the files themselves
+- **外部変更の検出**: 作成・改名完了時に対象のサイズと更新時刻を記録し、undo 実行時に別ファイルへ置き換わっていたり作成後に内容が書き込まれていたりする場合は誤削除・誤移動を防ぐため undo を拒否します。
+- **workspace 境界と symlink の検査**: 操作対象パスだけでなく親ディレクトリの正規化パスが workspace 内に収まっているかを検証し、symlink を介した workspace 外への書き込みやリンク先の誤削除を防ぎます。また、ツリー表示時点のエントリ種別（ファイルかディレクトリか）を実行時に再確認し、ファイルがディレクトリに置き換わっていた場合の再帰削除などを拒否します。
+- **リモート接続での操作**: リモートサーバ側の `fs.change` (`deco_remote::file_ops`) がローカルと同じ上書き禁止・境界検査を実行します。
 
-![Creating a file, typing into it, renaming it, and undoing that](img/file-mutations.svg)
+## 現在の制約
 
-`ctrl+n` creates a file, `ctrl+shift+n` creates a folder, `F2` renames and `delete` deletes. The same keys have other meanings in the text: `F2` renames the *symbol* under the cursor, and `delete` deletes a character. The `sideBarFocus` context key determines which command handles the key.
+<a id="not-built-yet"></a>
 
-**A new file is created at the selection and opened.** It is created in the selected folder, or in the selected file's parent directory. The new file then opens and receives keyboard focus, as with `enter`. The animation types into the new file immediately after creating it.
-
-**The new entry is selected.** After a create or rename, the selection moves to the new name, so a following `F2` or `delete` acts on that entry rather than on the previously selected one.
-
-**Renaming a file updates its open tabs.** Renaming an open file retargets its tab. The buffer, its unsaved changes and its undo history are kept. Renaming a *directory* retargets every tab inside it. Renaming `notes.txt` to `notes.md` also switches highlighting to Markdown, whether or not that tab is visible, unless the language was chosen manually. Save-as follows the same rule.
-
-### The tree has its own undo
-
-`ctrl+z` in the tree undoes the last file operation. `ctrl+z` in the text undoes text edits. The two undo stacks are separate and selected by focus, as in VS Code, so undo in the text never moves files. This also applies when the document has a [workspace edit](find-and-replace.md) to undo: in the tree, `ctrl+z` uses the tree's stack.
-
-**Undoing a rename checks that the file is still the one that was moved.** Another program can move the renamed file away and put a different file at that path. Undoing by path alone would then move that other file back and point your buffer at it. Size and modification time are recorded at the rename and checked at undo. This is a heuristic rather than proof of identity: a real identity is an inode on Unix and a file index on Windows, and the standard library provides the latter only behind an unstable feature. On a mismatch, the undo is refused.
-
-**Undoing a create removes only the created entry**, and only if it is unchanged. An empty file or folder cannot be identified by being empty, because another program can replace it with a *different* empty entry at the same path. The same size and time check used for rename undo is recorded when the create succeeds, and a mismatch is refused. If you created a file and have since typed in it and saved, `ctrl+z` in the tree refuses rather than deleting the file and its contents:
-
-```text
-could not delete parse.rs: parse.rs has been written to since it was
-created — delete it yourself if that is what you meant
-```
-
-The same applies to a folder that has gained any entries. Undoing the create at that point would delete work without the confirmation that an ordinary delete requires.
-
-**Deleting cannot be undone**, so it asks for confirmation:
-
-```text
-delete lexer.rs? this cannot be undone
-```
-
-Only a typed `y` confirms the delete. Enter on an empty prompt does not, so dismissing the prompt without reading it deletes nothing. Undoing a delete would require storing the file's bytes, which deco does not do, and there is no trash support because deco does not honour `files.enableTrash`. A delete clears the tree's undo stack, so a later `ctrl+z` cannot undo the operation *before* the delete. The stack is cleared only after the delete succeeds, so a delete refused by the filesystem leaves the stack unchanged.
-
-### What can still go wrong
-
-Before touching the disk, the tree checks that the name is a name and not a path, that the target is inside the workspace, and that no entry with that name exists. Other conditions can only be detected by attempting the operation, and another program can change the filesystem between the check and the attempt. The frontend therefore refuses to create over a file that appeared in the meantime and refuses to rename onto a name that has been taken, rather than truncating or replacing. When the filesystem returns an error, the operation is removed from the undo stack so that `ctrl+z` never offers to undo an operation that did not happen. A failed undo stays on the stack so it can be retried.
-
-**The resolved location of a path is checked, not only its spelling.** The tree has no filesystem and can only compare path strings. A directory replaced by a symlink after it was listed resolves elsewhere, and filesystem calls follow the link, so `New File` in a `src` that is now a link would write to the link target. Before anything is created, renamed or removed, the frontend resolves the containing directory and requires it to be inside the workspace.
-
-Creating is not affected by the race between check and operation, because `create_new` is a single operation and the filesystem refuses an existing target. **Renaming is affected.** The check that the target is free and the rename are two calls, and a file created between them is replaced rather than refused. Preventing this requires a no-replace rename, which the standard library does not offer on any platform. It would require `renameat2` on Linux, `renamex_np` on macOS and `MoveFileEx` on Windows: three pieces of unsafe platform code, each with a runtime fallback, in a codebase that currently has one `unsafe` block. A no-replace rename is not implemented, so this race remains possible.
-
-The symlink check has a similar race: a directory can be replaced between the check and the call. Preventing that requires `openat` with `O_NOFOLLOW` and a handle per path component, which the standard library also does not provide on any platform. The check covers the common case of an existing link in the workspace, for example one created by a build or a package manager. It does not prevent an attacker who replaces a directory between the two calls.
-
-**Rename and delete act on the entry type the tree was showing**, not on what is on disk when the frontend performs the operation. A folder replaced by a file since it was read is refused rather than moved as a folder, which would retarget every tab below the old path to a regular file.
-
-Delete follows the same rule. The confirmation names a file or a folder, and only that type is deleted. A file replaced by a directory since the tree last read it is refused rather than deleted recursively. The tree reads its directories again only every two seconds, so its view can be out of date.
-
-Deleting an open file detaches its tab rather than closing it. The buffer is kept, its path is cleared, and the status line reports this, so you can save the text elsewhere. The file's diagnostics are removed, and the language server is told that the document is closed.
-
-The same applies when a delete *partly* succeeds. Removing a directory can delete some entries and then stop on an entry that is locked or was created by another program. The deleted entries are gone, so the tree re-reads the directory **and everything below it**, and each tab is checked against the disk individually rather than detaching all or none of the tabs in the subtree. The tree's undo history is also cleared, as after a completed delete, because an irreversible change occurred and the older entries no longer match the filesystem.
-
-Only a *recursive* delete can partly succeed. Removing one file or one empty directory either succeeds or fails, so a refusal there keeps the undo history. A failed recursive delete clears the history only if something **was actually removed**: the tree checks the entries it knew about, and the files held by tabs, against the disk. A permission error on the directory itself stops the delete before any entry is removed, and the history is kept.
-
-The check covers only directories that have been read, which are the directories that were expanded. A file removed from a collapsed directory is not detected, because detecting it would require walking the whole workspace.
-
-When a directory is deleted, the tree's stored state for it is also removed. Otherwise a new directory created later with the same name would show the deleted directory's contents, already expanded. A **rename** keeps this state because only the name changed, so a renamed folder stays expanded with its rows intact.
-
-A tab is detached only when the disk reports that its file is **definitely** gone. The permission problem that stopped a delete can also stop the check, and a file that cannot be inspected has not necessarily been removed.
-
-A rename can remove a file's language, for example `main.rs` to `main.txt`. The language server's results for the file are then removed, because no server runs for a file without a language and the old diagnostics and highlighting would otherwise never be replaced.
-
-A rename that only changes capitalisation works on a case-insensitive filesystem, where `Foo.rs` and `foo.rs` are the same file. The check tests whether the target is *a different file*, not whether the name exists. It inspects the directory entry rather than its target, so a dangling symlink still counts as an existing entry. Otherwise it would be visible in neither check, because the tree lists only regular files and directories.
-
-Accepting the rename prompt without editing it does nothing. The comparison is made before the text is trimmed, so on a filesystem that allows a name such as `" report "`, pressing enter does not rename the file.
-
-Over a [remote connection](remote.md), the same operations run on the remote machine. The server carries them out with the same code as the local editor (`deco_remote::file_ops`), so a create never replaces an entry, a rename never lands on another file, and an undo is refused when the entry has changed since. Every path is confined to the served directory: the parent is resolved there, following links, and the final component is acted on as named, so deleting a link removes the link and never its target. A failure is reported with the path relative to the workspace. Because the remote's disk cannot be checked from here, a failed recursive delete re-reads the affected directories through the connection and drops the tree's undo history, but leaves tabs attached. A remote deco older than this protocol method is refused with a message to update it, rather than sent the extension API's `fs.rename` and `fs.delete`, which overwrite.
-
-## Two kinds of empty
-
-An empty side bar can have two causes, so it shows which one applies:
-
-```text
-reading the workspace…
-this workspace is empty
-```
-
-## Not built yet
-
-**Changes on disk are found by reading again, not by a watcher.** While the tree is on screen, the directories it shows are read again every two seconds, at most 64 per pass with each pass continuing where the last stopped, so a file another program creates, renames or deletes appears within two seconds. The selection stays on the same file when rows are added above it, and a folder that disappears is forgotten with its expansion state. A hidden tree is not read; it is brought up to date by the first pass after it is shown. This is local only: a remote tree changes only when a directory is read again, such as after a change made from the tree. A filesystem watcher would report sooner, but has platform-specific failure modes and would add a dependency.
-
-**No drag.** A click selects and opens a row (see [The mouse](mouse.md)), but a row cannot be dragged, so moving a file to another folder is not possible: rename accepts a name, not a path.
-
-**Creating, renaming and deleting are not `WorkspaceEdit`s.** They use the same division of responsibility, where the core decides and the frontend accesses the disk, but not the same type. A `WorkspaceEdit` describes edits *within* files, and a file that does not exist yet has no text to edit. Like a `WorkspaceEdit`, a rename updates the file and its tab together.
-
-There is one tree with one root: the root deco was started in. Opening a second workspace and switching between workspaces is covered in [the roadmap](roadmap.md#several-workspaces-switched-between).
+- **定期ポーリングによる更新検知**: ローカルセッションではツリー表示中に 2 秒間隔で展開済みディレクトリ（1 パス最大 64 件ずつ巡回）を再読込して外部変更を反映します。OS 固有のファイルシステム watcher およびリモートツリーの自動ポーリングは未実装です。
+- **ドラッグ移動と複数 workspace**: マウスドラッグによる別フォルダへのファイル移動（改名はパスではなく単一の名前のみ受付）、および起動後の workspace 切り替え (`openFolder`) は未実装です。

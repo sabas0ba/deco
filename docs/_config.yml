@@ -1,21 +1,11 @@
-# Jekyll configuration for the GitHub Pages site served from this directory.
-#
-# The site is built by GitHub Pages itself ("Deploy from a branch" → `main`,
-# `/docs`), so only plugins on the Pages allow-list may appear here. Every one
-# below is already enabled by default there. Listing them makes a local
-# `bundle exec jekyll serve` build the same site as GitHub.
-#
-# The theme is in `_layouts` and `assets/css` rather than in a gem so that the
-# site matches deco's appearance. The palette is deco's Dark Modern and Light
-# Modern, taken from `crates/deco-theme/src/defaults.rs`.
+# GitHub Pages 用 Jekyll 設定 (`main` branch `/docs` から直接ビルドされる)
+# GitHub Pages 標準有効プラグインのみを使用する。
 
 title: deco
-tagline: A lightweight, VS Code-compatible text editor written in Rust
+tagline: VS Code 互換の設定・keybindings・theme を備えた Rust 製テキストエディタ
 description: >-
-  Documentation for deco, a lightweight VS Code-compatible text editor written
-  in Rust. No Electron. Every feature is documented with an animation generated
-  from deco's own renderer.
-lang: en
+  VS Code の settings.json、keybindings.json、カラー theme と互換性を持つ Rust 製テキストエディタ deco の技術ドキュメント。各機能の動作を描画エンジンから生成した SVG アニメーションとともに解説する。
+lang: ja
 
 url: https://sabas0ba.github.io
 baseurl: /deco
@@ -30,10 +20,10 @@ kramdown:
   auto_ids: true
 
 plugins:
-  - jekyll-optional-front-matter # render .md files that carry no front matter
-  - jekyll-readme-index # README.md becomes the site index
-  - jekyll-relative-links # `editing.md` links resolve to the built page
-  - jekyll-titles-from-headings # page title comes from the leading heading
+  - jekyll-optional-front-matter
+  - jekyll-readme-index
+  - jekyll-relative-links
+  - jekyll-titles-from-headings
   - jekyll-seo-tag
   - jekyll-sitemap
 
@@ -48,8 +38,6 @@ relative_links:
   enabled: true
   collections: false
 
-# The layout prints the title itself, so the source heading would otherwise be
-# shown twice.
 titles_from_headings:
   enabled: true
   strip_title: true

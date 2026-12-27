@@ -1,204 +1,89 @@
-# Git
+# Git 連携
 
-![The branch in the status bar, unmoved by typing and refreshed by a save and a new file](img/git-status.svg)
+![status bar の branch 表示が入力中は変化せず、保存と新規ファイル作成で更新される動作](img/git-status.svg)
 
-deco reads git the same way VS Code does: it runs the `git` binary and parses its output. No library is linked. All three stages are built: **the branch and the changes relative to it, in the status bar**, **marks beside changed lines**, and **a source-control view** that stages, unstages and commits. Local branches can also be listed and switched after a preflight confirmation.
+`deco` は libgit2 等の外部ライブラリをリンクせず、VS Code と同様に `git` コマンドを直接実行して出力を解析します。**status bar での branch・変更件数表示**、**編集バッファに即応する gutter 差分記号**、**side-by-side diff と stage / unstage / discard / commit / ローカル branch 切替を備えた Source Control ビュー**を実装しています。
 
-```
+```text
 main ±2 ↑2
 ```
 
-Each marker is omitted when its count is zero, as with the problem counts. A permanent `0 changed` would add noise; the absence of a marker means zero.
+件数が 0 の項目は省略されます。
 
-| | |
+| 表示 | 意味 |
 | --- | --- |
-| `main` | the branch, or a seven-character commit id when `HEAD` is detached |
-| `±2` | two files differ from `HEAD` — staged, unstaged or untracked |
-| `↑2 ↓1` | two commits to push, one to pull; only when the branch tracks another |
-| `!1` | one file a merge left conflicted, which has to be dealt with first |
+| `main` | 現在の branch 名（detached `HEAD` 時は 7 文字の commit ID） |
+| `±2` | `HEAD` と差異があるファイル数（staged / unstaged / untracked をファイル単位で集計） |
+| `↑2 ↓1` | upstream branch に対する未 push / 未 pull の commit 数 |
+| `!1` | マージ競合が発生しているファイル数 |
 
-**One per file, not one per side.** A file that is staged *and* modified since counts once, because the count is the number of files that differ from `HEAD`. The [source-control view](#the-source-control-view) shows such a file as two rows, one per side; see below.
+## 変更行の gutter 記号
 
-## Marks beside the changed lines
+![コミット済みファイルを編集した際に 3 種類の gutter 記号が即座に更新される動作](img/git-gutter.svg)
 
-![Editing a committed file, and the three marks appearing as it changes](img/git-gutter.svg)
+| 記号 | 意味 | テーマ色キー |
+| --- | --- | --- |
+| `┃` (太線) | `HEAD` に存在しない追加行 | `editorGutter.addedBackground` |
+| `│` (細線) | `HEAD` から内容が変更された行 | `editorGutter.modifiedBackground` |
+| `▔` (上端線) | この行の直前にあった行が削除された位置 | `editorGutter.deletedBackground` |
 
-| | |
+色覚特性に依存せず追加行と変更行を判別できるよう、色だけでなく線の太さを変えています。
+
+`HEAD` 時点のテキスト取得（commit ごとに 1 回のみ `git` プロセスで取得しキャッシュ）と、現在のバッファとの Myers 行差分計算（プロセス内の純粋計算）を分離しているため、1 文字入力するたびに `git` を起動することなく未保存の編集内容に対してリアルタイムに記号が追従します。別ターミナルで `git commit` が実行されて `HEAD` の commit ID が変わった場合はキャッシュを破棄して再取得します。
+
+## Source Control ビューと side-by-side diff
+
+<a id="the-source-control-view"></a>
+
+![Source Control ビューを開き、2 つのファイルを stage して commit する動作](img/git-view.svg)
+
+`ctrl+shift+g` (`workbench.view.scm`) で side bar に Source Control ビューを開いてフォーカスします。一覧は対処の優先順に **Merge Changes**、**Staged Changes**、**Changes**、**Untracked** の見出しで分類され、各行に Git の状態文字 (`M`, `A`, `D`, `R`, `U`, `?`) を表示します。stage 後にさらに編集されたファイルは Staged Changes と Changes の両方に表示されます。リスト並び替え後も選択カーソルは行番号ではなく同じファイルを追跡します。
+
+ファイル行で `enter`（またはダブルクリック）を実行すると読み取り専用の **side-by-side diff** が開きます。Staged Changes 行は **HEAD ↔ Index**、Changes および Untracked 行は **Index ↔ Working Tree** を比較します。`ctrl+1` / `ctrl+2` で左右ペイン間を移動し、`ctrl+w` で元の編集タブに戻ります。
+
+![変更行の side-by-side diff を開いて左右ペインを確認し閉じる動作](img/git-diff.svg)
+
+### 対応コマンド
+
+| コマンド | キー | 動作 |
+| --- | --- | --- |
+| `workbench.view.scm` | `ctrl+shift+g` | Source Control ビューを表示してフォーカス |
+| `git.stage` | コマンドパレット | 選択中ファイルの作業ツリー変更を index に追加 |
+| `git.stageAll` | コマンドパレット | すべての変更を index に追加 |
+| `git.unstage` | コマンドパレット | 選択中ファイルを index から戻す |
+| `git.unstageAll` | コマンドパレット | すべての staged 変更を index から戻す（初期 branch にも対応） |
+| `git.clean` | コマンドパレット | `y` 確認後に選択中ファイルの未ステージ変更を破棄（untracked は削除） |
+| `git.cleanAll` | コマンドパレット | `y` 確認後にすべての未ステージ変更・untracked ファイルを一括破棄（staged 変更は保持） |
+| `git.commit` | `ctrl+enter` | メッセージ入力後に staged 変更を commit（`pre-commit` 等の Git hook を実行） |
+| `git.checkout` | コマンドパレット | ローカル branch 一覧・影響事前確認のうえで branch を切替 |
+| `git.refresh` | コマンドパレット | `git status` を再取得 |
+
+### ブランチ切り替え (`git.checkout`)
+
+![ローカル branch を選択し、事前検査を確認して切り替える動作](img/git-checkout.svg)
+
+`git.checkout` はローカル branch の一覧を表示し、選択後に変更パス数および引き継がれる staged / unstaged / untracked 件数を事前集計して確認を求めます（既定選択肢は **Cancel**）。強制フラグ (`--force`) は付与しないため、作業ツリーが上書きされる状況では Git 側が切り替えを拒否します。また、エディタ上に未保存タブがある間やマージ競合中は事前に拒否します。切り替え成功後は開いている全クリーンタブを再読込し、旧 branch の undo 履歴を破棄します。
+
+### 変更の破棄 (`git.clean` / `git.cleanAll`)
+
+未ステージの変更や untracked ファイルは破棄すると Git から復元できないため、確認プロンプトで `y` を入力して `enter` を押した場合のみ実行されます。
+
+- **変更された追跡ファイル**: staged 状態（未 stage なら `HEAD`）へ戻します。staged 済みの変更自体は破棄しません（破棄する場合は先に unstage します）。
+- **untracked ファイル**: 作業ツリーから削除します（`.gitignore` 対象ファイルは削除しません）。
+- **安全検査**: エディタ上に未保存の変更があるファイルやマージ競合ファイルが含まれる場合は事前に拒否します。また、確認プロンプト表示中に外部で `git add` や `git commit` が行われた場合の競合（TOCTOU）を防ぐため、実行直前に `git status` を再検証し、状態が変化していた場合は何も破棄せず中断します。パス指定には `--literal-pathspecs` を用いるため、`[k]eep.txt` のような glob 文字を含むファイル名も単一パスとして安全に扱われます。
+
+### 対象外の操作
+
+`push`、`pull`、`fetch` などのネットワーク操作は認証情報プロンプトの取り扱いを伴うため実装していません。
+
+## 実行タイミング・リモート対応・プロセス呼び出し仕様
+
+`git status` はキー入力ごとではなく、起動時・ファイル保存時・ツリーでのファイル作成 / 改名 / 削除時・Git 操作完了時に専用ワーカースレッド上で非同期実行されます。リモートセッションでは通常のファイル読み書き用接続とは別の SCM 専用接続を介してリモートマシン上の `git` を実行します（セキュリティ境界維持のため、リモート workspace がリポジトリのサブディレクトリである場合や `.git` 管理領域が workspace 外を指す linked worktree の場合は SCM 操作を拒否します）。
+
+子プロセス起動時はシェルを介さず引数ベクタで `git status --porcelain=v2 --branch -z --untracked-files=all` および `--textconv` なしの `git show HEAD:<path>` を実行し、環境変数 `GIT_OPTIONAL_LOCKS=0`（他ターミナルでの `git commit` との index lock 競合防止）と `GIT_TERMINAL_PROMPT=0`（対話入力待ちによるハング防止）を設定します。
+
+| 設定キー | 動作 |
 | --- | --- |
-| `┃` | the line is not in the committed file at all |
-| `│` | it is there, and says something else |
-| `▔` | lines were removed just above this one |
-
-**Marks use both shape and colour.** VS Code distinguishes added from modified lines only by colour, so users who cannot tell its green from its blue lose the distinction. Thick and thin bars distinguish added and modified lines without relying on colour. The colours are VS Code's: `editorGutter.addedBackground`, `editorGutter.modifiedBackground` and `editorGutter.deletedBackground`, so a theme that sets them is applied.
-
-A deletion has no remaining line to mark, so its mark is drawn on the **top edge** of the line that now follows the removed lines. A run of *replaced* lines is one modified hunk, not an addition next to a deletion. This matches git's output and what the user changed.
-
-**The marks reflect the current buffer contents.** Editing a line shows its mark immediately; restoring the line to the committed text removes the mark. This is why the diff runs in process: a gutter updated only on save would describe the file, not the screen.
-
-The committed text and the comparison are therefore handled separately. Fetching the committed text requires a process, and the text changes only on commit. deco watches the commit id reported by `git status` and discards the cached text when it changes, so a `git commit` in another terminal clears the gutter. The comparison is pure, so it is recomputed as you type. This means one `git` process per commit and none per keystroke.
-
-The GPU frontend draws the same marks, from the same frame.
-
-## The source-control view
-
-![Opening the source-control view, staging both files and committing them](img/git-view.svg)
-
-`ctrl+shift+g` opens and focuses the source-control view in the side bar. `ctrl+shift+e` switches focus to the [file tree](files.md).
-
-Rows are grouped by the action they need, in the order they must be handled: **Merge Changes** first because a conflict blocks other operations, then **Staged Changes**, **Changes** and **Untracked**. The letter beside each name is git's status code: `M`, `A`, `D`, `R`, `U` for a conflict, and `?` for an untracked file.
-
-**A file can appear twice.** A file that is staged and modified again since appears as two rows under two headings, because unstaging the first and staging the second act on the same file in opposite directions. The status bar's `±` count deliberately counts the file once: it reports how many files need attention, and counting a file twice would contradict that meaning.
-
-**Selection remains on the same file when the list is reordered.** Staging reorders the list. If the selection kept its row index, it would move to a different file, and the next command would act on that file.
-
-`enter` opens a read-only, side-by-side diff and the keyboard goes with it.
-Staged rows compare **HEAD ↔ Index**; Changes and Untracked compare
-**Index ↔ Working Tree**. That boundary matters when the same file appears
-twice: the staged row shows only what the next commit records, while the other
-row shows only what staging again would add. `ctrl+w` closes the diff and
-returns to the tab underneath; `ctrl+1` and `ctrl+2` move between its sides.
-
-![Opening a modified row, moving between the aligned diff panes, and closing the comparison](img/git-diff.svg)
-
-Added, removed and modified rows have distinct gutter marks, and alignment gaps
-keep the two sides on the same screen row. Changed rows also carry a thin tint
-across their full width: removed content uses
-`diffEditor.removedLineBackground`, and inserted content uses
-`diffEditor.insertedLineBackground`. Translucent theme colours are composited
-over the editor background for terminals. The comparison is fetched on a worker,
-so opening one does not stop the editor from painting. Merge-conflict rows are
-refused for now: presenting their unresolved stages as an ordinary two-way diff
-would hide the part that must be resolved.
-
-### The commands
-
-VS Code has no default key for most of these commands; its view uses buttons on each row. deco has no buttons and does not add key bindings that VS Code does not have. The commands are therefore available in the command palette (`ctrl+shift+p`), as used in the animation above.
-
-| Command | What it does |
-| --- | --- |
-| `workbench.view.scm` | `ctrl+shift+g` — show the view and focus it |
-| `git.stage` | add the selected file's working-tree state to the index |
-| `git.stageAll` | add everything git reported |
-| `git.unstage` | take the selected file back out of the index |
-| `git.clean` | discard the selected file's unstaged changes, or delete it if it is untracked, after a typed `y` |
-| `git.commit` | `ctrl+enter` — ask for a message, then record what is staged |
-| `git.checkout` | list local branches, preview the switch, then ask for confirmation |
-| `git.refresh` | ask git again |
-
-**Every refusal happens before a process starts.** Staging a file that is already staged would succeed without changing anything, so deco reports that it could not stage the file instead of reporting a change. Committing with nothing staged does not open the message box, so you do not write a commit message only to learn that there was nothing to commit.
-
-**Commits run Git hooks.** A `pre-commit` hook that reformats or rejects a commit is part of your setup, and running it is the main reason to use the git binary instead of a library. Their stdin is closed and `GIT_TERMINAL_PROMPT` is `0`, so
-Git's own terminal prompt is disabled and a hook reading stdin gets EOF. A hook
-is still an arbitrary program: it can open `/dev/tty`, show a graphical prompt
-or run for a long time, and deco does not sandbox or bypass that behaviour.
-
-### Switching branches
-
-![Choosing a local branch, reviewing the preflight and switching without discarding an untracked file](img/git-checkout.svg)
-
-`git.checkout` first lists existing **local** branches. Remote-tracking names are not included, because choosing one would also create a local branch, which is a separate decision. After a branch is selected, deco asks Git how
-many committed paths differ and counts the staged, unstaged and untracked work
-that would have to come along.
-
-The confirmation selects **Cancel** by default and says plainly that no local
-work will be discarded. The actual command has no force flag; if a tracked or
-untracked file would be overwritten, Git refuses the switch and the current
-branch remains in place. Merge conflicts are refused before confirmation.
-
-Unsaved editor buffers are a separate boundary because Git cannot see them.
-Checkout is refused while any tab has unsaved text. After a successful switch,
-every clean open file is re-read and its old undo history is dropped so a later
-save or undo cannot put the previous branch's contents back. If a file is absent
-on the target branch, its old text is detached into an unsaved tab rather than
-silently closed.
-
-### Discarding changes
-
-`git.clean` (Git: Discard Changes) throws away the selected file's unstaged changes. Git keeps no copy of them and deco has no trash, so it asks first, in the same way as the [tree's delete](files.md): the status line names the file and says that the changes cannot be recovered, and only a typed `y` followed by `enter` discards. `enter` alone keeps them.
-
-- **A changed file returns to its staged version**, or to `HEAD` when nothing is staged (`git checkout -- <file>`). A staged change is your work too, so it is kept; to discard it, unstage it first. A staged row is refused with that explanation.
-- **An untracked file is deleted** (`git clean --force -- <file>`). The question says that it has never been committed.
-- **A file with unsaved changes in the editor is refused.** The editor would keep the discarded text, and the next save would write it back.
-- **Merge conflicts are refused**, because they are resolved, not discarded.
-
-Git is asked for the file's state again immediately before the command runs. If another program has staged, committed or added the file since the view was drawn, nothing is discarded and the reason is shown. The path is passed with `--literal-pathspecs`, so a file named like a pattern, such as `[k]eep.txt`, never matches other files. Open files are read again afterwards, as after a checkout; a deleted untracked file's tab keeps its text as unsaved.
-
-There is no "discard all" yet.
-
-### What it deliberately will not do
-
-**Network operations.** Push, pull and fetch are not implemented. These require credentials, and deco would have to be trusted to handle credential prompts. Reading and staging need neither.
-
-## When it runs
-
-Scheduling needs care, because a naive implementation would start a process per keystroke.
-
-`git status` runs when its output may have changed: after a **save**, after a file is **created, renamed or deleted** in the tree, and once at startup. Typing does not run it, as the first animation shows: the file is edited and the status bar does not change until `ctrl+s`. The *marks* are pure computations and update on every keystroke.
-
-It runs **on a separate thread**. On deco's own checkout `git status` takes a few milliseconds; on a working tree with a million files it takes much longer. A briefly outdated branch name is preferable to an editor that stops drawing while git runs.
-
-In a **remote session**, status, committed text, diff comparisons, branch
-preflight, checkout, stage, unstage and commit run through a second server connection on the machine
-holding the repository. That connection has one worker and one request in
-flight: a slow status or commit hook neither blocks the terminal loop nor races
-another repository write. The ordinary connection remains available for file
-reads and extension requests.
-
-The remote server does not expand its authority to find a repository. If the
-served workspace is only a subdirectory and the repository begins above it,
-source control is refused; restart with the repository root as `--workspace`.
-
-**One run at a time, without losing requests.** The pending-request flag is cleared when a run *starts*, not when it returns. A save made while git is still running sets the flag again, the earlier result does not clear it, and another run follows. Clearing the flag when the result arrived would lose that save, and the status bar would stay wrong until the next one.
-
-## When there is nothing to show
-
-Three situations look identical on screen. All three show nothing: no branch, and no empty space where it would be:
-
-- **No git on this machine.** The feature is *absent*, not broken.
-- **The folder is not a repository.** This is normal and does not need a status bar entry.
-- **No result yet**, before the first run completes.
-
-The first two are remembered for the session and not checked again, because they will still be true after the next save and spawning a process to re-check them has no benefit. Other failures, such as git refusing because a rebase is in progress or an index lock held by a command in a terminal, are transient, so the next save retries.
-
-The reason is stored even though there is nowhere to display it yet. When the [panel](chrome.md) has an output view, the reason will be shown there. Until then, the frontend can read it and a test asserts it.
-
-## Settings
-
-| Setting | What deco does with it |
-| --- | --- |
-| `git.enabled` | VS Code's meaning and VS Code's default of `true`. Turning it off stops the process being spawned *and* takes the segment off the bar — a setting that only hid the result would still be paying for it |
-| `git.path` | Where `git` is for a local session. Empty or unset means whatever `PATH` finds. A remote session uses `git` from the server's `PATH`; allowing an untrusted remote setting to choose a program requires the same consent model as a language server and is not implemented |
-| `git.decorations.enabled` | The gutter marks. Turning it off stops the committed text being fetched as well, not just the marks being drawn — the branch stays in the status bar |
-
-## Why the binary and not a library
-
-The same three reasons VS Code has:
-
-- **It uses the user's git configuration.** This includes their `includeIf` config, `credential.helper`, hooks and `core.fsmonitor`. A library implements only a subset of this and can then disagree with the command line the user checks their work with.
-- **It needs no Git implementation dependency.** `deco-scm` uses `thiserror` for its errors and `serde` to carry status and operations over deco's own remote protocol. Anyone opening a repository already has the binary, libgit2 would add its own dependency subtree, and the [README](https://github.com/sabas0ba/deco#readme) publishes deco's crate count.
-- **A missing binary is a supported state.** If git is not installed, the feature is unavailable, and deco can report that directly.
-
-## How it is read
-
-`git status --porcelain=v2 --branch -z --untracked-files=all` for the bar, and `git show HEAD:<path>` for the committed text behind the marks. Both run as an argument vector without a shell, which matters because `$(rm -rf ~)` is a legal branch name.
-
-**Every path is relative to the repository root**, which is how git reports and accepts paths. Paths are not relative to the folder deco was started in: opening a subdirectory of a repository is common, and the two coordinate systems differ in that case. `git rev-parse --show-toplevel` is run once so that they stay consistent. (`HEAD:./a` would instead resolve against the working directory, and a gutter computed from the wrong blob looks the same as a correct one.)
-
-`git show` is deliberately run **without** `--textconv`. A repository can configure a filter that runs an arbitrary program to render a file, and the gutter does not justify running programs configured in `.gitattributes`.
-
-`--untracked-files=all` is used instead of git's default `normal`, which reports a new directory as one `? newdir/` record. The count above is per *file*, so with the default a newly added folder containing a dozen files would count as `±1`, which undercounts a common operation. This requires walking untracked directories, but ignored files are still skipped, so directories such as `target/` and `node_modules/` are not walked.
-
-`-z` is used for correctness, not performance. Without it, git C-quotes any path containing a space, a quote or a non-ASCII byte, and separates a rename's two paths with a tab, which a path may also contain. A parser would have to reverse git's quoting exactly, and a parsing error could misidentify such paths. With `-z`, every field ends with a NUL and there is no quoting.
-
-The diff uses Myers' algorithm, as `git diff` does. The common prefix and suffix are removed before the search starts, so the cost of an edit in a thousand-line file depends on the size of the edit rather than the size of the file. The search stops after two thousand edits, because a file that has been replaced entirely has no useful gutter. Beyond that limit, the middle section becomes one modified block and this is reported, instead of showing approximate marks.
-
-The status parser is pure: it takes bytes and returns a status, without a process, filesystem or clock. A detached head, an unborn branch, a rename, a merge conflict and a path with spaces are each tested with a string literal instead of a repository built in CI.
-
-Two environment variables are set for the child process, each preventing a specific failure:
-
-- `GIT_OPTIONAL_LOCKS=0`: reading status must never take the index lock, so a status refresh on save cannot make a `git commit` in another terminal fail.
-- `GIT_TERMINAL_PROMPT=0`: deco cannot answer prompts, so an operation that would prompt fails instead of waiting indefinitely.
-
-## Not built yet
-
-**No watcher.** A commit made in a terminal appears on the next save, not immediately. The [file tree](files.md#not-built-yet) has the same limitation for the same reason, and one watcher will address both.
+| `git.enabled` | 既定 `true`。`false` にすると `git` プロセスの起動自体を停止し status bar 表示を消す |
+| `git.path` | ローカルセッションで使用する `git` 実行ファイルパス（未指定時は `PATH` から検索） |
+| `git.decorations.enabled` | 既定 `true`。`false` にすると gutter 差分記号の描画と `HEAD` テキスト取得を停止する |

@@ -1,260 +1,161 @@
-# Editing
+# テキスト編集
 
-Commands use VS Code's identifiers, for example `editor.action.commentLine` rather than `deco.comment`. A binding in your `keybindings.json` therefore refers to the same command that deco runs by default.
+コマンドにはすべて VS Code と同一の識別子（例: `deco.comment` ではなく `editor.action.commentLine`）を使用します。そのため既存の `keybindings.json` に記述されたバインドはそのまま同じコマンドを参照します。
 
-## Lines and comments
+## 行操作・コメント・テキスト変換
 
-`alt+up` / `alt+down` move the line or the selected block. `ctrl+/` toggles the line comment using the open language's token. `ctrl+shift+alt+down` copies the line downwards. Undo groups edits by time and kind, so one `ctrl+z` removes the whole comment rather than one character of it.
+`alt+up` / `alt+down` で現在行または選択ブロックを上下に移動し、`ctrl+/` で現在の言語に応じた行コメントを切り替えます。`ctrl+shift+alt+down` で行を下方向に複製します。undo 履歴は時間間隔と編集種別でトランザクションをまとめるため、1 回の `ctrl+z` でコメント付与全体を取り消せます。
 
-![Moving a line, commenting it, undoing, and copying a line](img/editing.svg)
+![行移動、コメント切り替え、undo、行複製](img/editing.svg)
 
-| Key | Command |
+| キー | コマンド |
 | --- | --- |
-| `alt+up` / `alt+down` | `editor.action.moveLinesUpAction` / `…DownAction` |
-| `ctrl+shift+alt+up` / `…+down` | `editor.action.copyLinesUpAction` / `…DownAction` |
+| `alt+up` / `alt+down` | `editor.action.moveLinesUpAction` / `editor.action.moveLinesDownAction` |
+| `ctrl+shift+alt+up` / `ctrl+shift+alt+down` | `editor.action.copyLinesUpAction` / `editor.action.copyLinesDownAction` |
 | `ctrl+shift+k` | `editor.action.deleteLines` |
-| `ctrl+enter` / `ctrl+shift+enter` | `editor.action.insertLineAfter` / `…Before` |
+| `ctrl+enter` / `ctrl+shift+enter` | `editor.action.insertLineAfter` / `editor.action.insertLineBefore` |
 | `ctrl+/` | `editor.action.commentLine` |
-| `ctrl+k ctrl+c` / `ctrl+k ctrl+u` | `editor.action.addCommentLine` / `…remove…` |
+| `ctrl+k ctrl+c` / `ctrl+k ctrl+u` | `editor.action.addCommentLine` / `editor.action.removeCommentLine` |
 | `ctrl+shift+a` | `editor.action.blockComment` |
-| `ctrl+]` / `ctrl+[` | `editor.action.indentLines` / `…outdentLines` |
+| `ctrl+]` / `ctrl+[` | `editor.action.indentLines` / `editor.action.outdentLines` |
+| `ctrl+k ctrl+x` | `editor.action.trimTrailingWhitespace` |
+| コマンドパレット | `editor.action.joinLines` |
+| コマンドパレット | `editor.action.sortLinesAscending` / `editor.action.sortLinesDescending` |
+| コマンドパレット | `editor.action.transformToUppercase` / `editor.action.transformToLowercase` |
+| コマンドパレット | `editor.action.duplicateSelection` |
+| コマンドパレット | `editor.action.indentationToSpaces` / `editor.action.indentationToTabs` |
+| コマンドパレット | `workbench.action.editor.changeEOL` |
 
-Commenting is idempotent in both directions. `ctrl+k ctrl+c` leaves an already-commented line unchanged rather than commenting it twice, and a partly commented selection becomes fully commented rather than being toggled line by line. Blank lines are skipped, and the token is inserted after the indentation rather than at column zero.
+コメント操作は両方向で冪等です。`ctrl+k ctrl+c` は既にコメント化された行を二重にコメント化せず、一部のみコメント化された選択範囲は全体を一括でコメント化します。空行はスキップされ、コメント記号は列 0 ではなくインデントの直後に挿入されます。
 
-### Block comments
+`files.trimTrailingWhitespace: true` を設定すると、ファイル保存時 (`ctrl+s`、Save As、Save All、自動保存) に行末の半角空白とタブを自動削除します。`workbench.action.editor.changeEOL` は改行コードを `LF` と `CRLF` の間で切り替え、`CRLF` の場合は status bar に `CRLF` を表示します。
 
-`ctrl+shift+a` encloses the selection in block-comment delimiters. Line-comment commands instead add a comment token to each selected line.
+### ブロックコメント
 
-![Wrapping two lines in a block comment, unwrapping, and opening an empty one](img/block-comment.svg)
+`ctrl+shift+a` は選択範囲をブロックコメント記号で囲みます。再実行すると付与した記号を除去します（記号が選択範囲の内側にある場合と直外にある場合の双方を認識します）。未選択時は空のブロックコメントを挿入して中央にカーソルを置きます。
 
-**Pressing it again removes the delimiters it added.** After wrapping, the inner text stays selected. The command recognises a commented selection in two forms: with the delimiters inside the selection, as when you select a commented region, or immediately outside it, as after a wrap. Without both forms, the second press would add another comment.
+![2 行のブロックコメント化、解除、空ブロックコメントの挿入](img/block-comment.svg)
 
-With nothing selected, it inserts an empty comment and places the caret between the spaces. All cursors are wrapped in one undo step.
-
-| Language | Delimiters |
+| 言語 | 区切り記号 |
 | --- | --- |
-| Rust, TypeScript, JavaScript, Go, C, C++, Java, CSS, JSONC, SQL | `/*` `*/` |
+| Rust, TypeScript, JavaScript, Go, C, C++, C#, Java, Scala, Nix, CSS, JSONC, SQL | `/*` `*/` |
 | HTML, XML, Markdown | `<!--` `-->` |
 | Lua | `--[[` `]]` |
 | Python | `"""` `"""` |
 
-HTML, XML and Markdown are listed even though [the lexer](highlighting.md) does not colour them, because wrapping a selection needs only the delimiters, not a grammar.
+HTML、XML、Markdown は[内蔵 lexer](highlighting.md) の着色対象外ですが、区切り記号のみで動作するためブロックコメントに対応しています。Shell、YAML、TOML、Makefile、Dockerfile、Zig、JSON には言語仕様上のブロックコメントが存在しません。Ruby の `=begin` / `=end` は行頭単独配置が必須であり行途中での囲みコメントが構文エラーになるため除外しています。Python の `"""` は厳密には文字列リテラルですが、VS Code と同様に文の位置で囲み無効化として機能します。
 
-Some languages are intentionally not listed. **Shell, YAML, TOML, Makefile, Dockerfile and JSON** have no block comment, and VS Code defines none for them; the key reports that the language has none. **Ruby** is excluded although VS Code offers `=begin` / `=end`. Each of these must be alone at the start of a line, so wrapping a selection in the middle of a line would produce text that Ruby cannot parse.
+## 自動インデント
 
-**Python's `"""` is a string, not a comment.** VS Code inserts it, and it prevents the enclosed code from running. It is an expression statement, however, so it is valid only where a statement is allowed. deco follows VS Code here.
+`editor.autoIndent` は改行時に前行のインデントを引き継ぎ、開き括弧と閉じ括弧の間で改行した際にブロックを展開します。
 
-## A new line starts where the old one started
+![波括弧入力後の Enter によるブロック展開](img/auto-indent.svg)
 
-`editor.autoIndent` copies the indentation to the new line, and opens a block when the caret is between a pair of brackets.
-
-![Typing a brace, pressing enter, and typing inside the block](img/auto-indent.svg)
-
-| `editor.autoIndent` | On `enter` |
+| `editor.autoIndent` | `enter` 時の動作 |
 | --- | --- |
-| `none` | Column zero |
-| `keep` | The previous line's indentation |
-| `brackets` (default) | And one level deeper after an opening bracket |
+| `none` | 列 0 から開始 |
+| `keep` | 前行のインデントを維持 |
+| `brackets` (既定) | 前行のインデントを維持し、開き括弧直後では 1 段深くする |
 
-`advanced` and `full` resolve to `brackets`. In VS Code, both also apply the `indentationRules` from a language configuration. deco has no such rules to read, so it reports which of the five modes it uses.
+`advanced` および `full` は `brackets` として解決されます（言語別の正規表現 `indentationRules` は読み込まないため）。`{|}` の状態で `enter` を押すと、閉じ括弧が外側のインデントで次行へ送られ、カーソルは 1 段深い中央行に配置されます。行頭インデントの途中で改行した場合はカーソルより左側の空白のみを引き継ぎます。
 
-**`{|}` and `enter` opens a block**: the closing bracket moves to its own line at the outer indent, and the caret is placed on an indented line between them. This works with [auto-closing brackets](#auto-closing-brackets): typing `{` produces `{}`, and `enter` opens it.
+### 自動挿入インデントの整理
 
-Pressing enter *inside* a line's indentation copies only the indentation before the caret. For example, pressing enter two spaces into an eight-space indent gives a new line indented by two. Each cursor gets the indent of its own line.
+`editor.trimAutoWhitespace`（既定 `true`）は、自動インデントされた行に何も入力せず離れた場合にその空白を除去し、空行に末尾空白が残るのを防ぎます。
 
-`ctrl+enter` (`editor.action.insertLineAfter`) has always copied the indentation. `enter` is bound to `type` with a newline, which is a plain insertion, so it previously started the new line at column zero.
+![Enter 2 回押下時に空行の自動インデントが除去される動作](img/trim-auto-whitespace.svg)
 
-### An indent you press past is taken back
+削除対象になるのは `deco` が自動挿入した空白のみであり、手動入力した空白や一度文字を入力した行は削除されません。削除前にバッファ上の行内容が挿入時点の空白と完全一致するかを検証し、次の編集操作と同一トランザクションに含めるため、1 回の `ctrl+z` でまとめて元に戻ります。
 
-`editor.trimAutoWhitespace` (default true) removes an auto-inserted indent from a line you leave empty, so an extra enter does not leave trailing whitespace in the file.
+## 端末制御文字と双方向文字の無害化
 
-![Pressing enter twice, and the abandoned line coming back empty](img/trim-auto-whitespace.svg)
+ターミナルエミュレータは出力された制御シーケンスを解釈します。たとえばファイル内の `\x1b[31m` は以降の表示色を変え、`\x1b]52;c;…\x07` (OSC 52) は対応端末のシステムクリップボードを書き換えます。
 
-Only an indent **inserted by deco** can be trimmed. Whitespace you typed is not trimmed, and an inserted indent is no longer trimmed once you type anything else on that line.
+`deco` は制御文字を生バイトとして端末に出力せず、すべて幅 1 列の Unicode Control Pictures（ESC は `␛`、BEL は `␇`、DEL は `␡` など）または空白に置換します。この無害化は本文描画だけでなく、タブバーや status bar のファイル名、検索結果行、起動時の設定エラー出力、`deco --print-config` の出力すべてに適用されます。
 
-Two checks keep this safe:
-
-- The line is checked **against the buffer** before anything is deleted. A line is trimmed only if it still contains exactly the inserted whitespace and nothing else, so a stale record does not delete text.
-- The trim is part of **the same transaction** as the edit that left the line, so one `ctrl+z` undoes one action.
-
-The trim happens on the next **edit**, not on the next cursor movement. VS Code trims when the caret leaves the line; deco waits until the next edit so the trim can be added to that edit's transaction. The whitespace is not visible in between, and the saved file is the same in both cases unless you save before the next edit.
-
-## A file cannot talk to your terminal
-
-A terminal *interprets* the bytes written to it. A document containing `\x1b[31m` would recolour everything after it, `\x07` rings the bell, and `\x1b]52;c;…\x07` is OSC 52, which **writes the clipboard** on terminals that support it: iTerm2, kitty, foot, recent xterm, Windows Terminal, and tmux with `set-clipboard on`.
-
-deco therefore never writes a control character as itself. Each is replaced by its Unicode Control Pictures glyph, such as `␛` for escape, `␇` for bell and `␡` for delete. Each glyph is one column wide, so the substitution does not change the layout.
-
-| `editor.renderControlCharacters` | What is drawn |
+| `editor.renderControlCharacters` | 描画内容 |
 | --- | --- |
-| `true` (default) | The picture, in `editorWhitespace.foreground` |
-| `false` | A blank of the same width |
+| `true` (既定) | `editorWhitespace.foreground` 色で代替グリフを描画 |
+| `false` | 同じ幅の空白を描画 |
 
-The setting chooses between the glyph and a blank. It cannot send the raw byte, because that would let the file's content control the terminal.
+### 双方向制御文字 (Trojan Source 対策) と不可視文字
 
-The substitution is applied at every terminal write, not only where the document text is drawn, because text from other sources also reaches the terminal:
+<a id="combining-marks-and-other-clusters"></a>
 
-- a **file name** appears in the tab bar and the status bar;
-- a **search result** shows a line from another file in a prompt row;
-- a **configuration problem** quotes a settings file value, such as a theme name or a broken keybinding. The binary prints these *before the alternate screen opens*, directly to the shell's terminal. A cloned repository's `.vscode/settings.json` is untrusted text, the same concern that applies to a workspace-defined [language server](language-servers.md#configuring-a-server);
-- `deco --print-config` prints the resolved theme, language and font family, which all come from a settings file.
+`U+202E` などの Unicode 双方向制御文字（`U+202A`–`U+202E`、`U+2066`–`U+2069`、`U+200E`、`U+200F`、`U+061C`）は表示上の文字順序とコンパイラが解釈する論理順序を乖離させます（CVE-2021-42574 / Trojan Source）。`deco` は `editor.renderControlCharacters` の設定値にかかわらず、これらを `editorUnicodeHighlight.border`（未定義時は `editorWarning.foreground`）色の `␦` (`U+2426`) として描画し、生文字を送出しません。
 
-The renderer substitutes characters in the document according to the setting. The painter and the command-line output substitute them unconditionally. Applying the substitution at the write also covers output sources added later.
+ゼロ幅空白 (`U+200B`)、単独の ZWNJ/ZWJ (`U+200C`/`U+200D`)、単語結合子 (`U+2060`–`U+2064`)、行中 BOM (`U+FEFF`)、ソフトハイフン (`U+00AD`)、`U+180E` は `editor.unicodeHighlight.invisibleCharacters`（既定 `true`）に従って `␦` または空白 1 列で描画します。絵文字シーケンス内部の `U+200D` など書記素クラスタを構成する接合子はクラスタの一部として描画します。
 
-### Bidirectional formatting characters
+テキスト幅とカーソル移動はすべて拡張書記素クラスタ (UAX #29) 単位で計算されます。結合アクセント付き文字、濁点分離仮名、ZWJ 結合絵文字は 1 文字として扱われ、東アジア全角文字および絵文字は 2 列、それ以外は 1 列に配置されます。なお、視覚類似文字 (`editor.unicodeHighlight.ambiguousCharacters`) の強調は未実装です。
 
-`U+202E` and related characters reorder the characters around them, so a line can display differently from the code a compiler reads. This is the Trojan Source attack (CVE-2021-42574). deco draws each of them as `␦` (U+2426) in the theme's `editorUnicodeHighlight.border` colour, or `editorWarning.foreground` when the theme does not set it, and never writes the character itself to the terminal.
+## システムクリップボード連携
 
-The characters covered are the embeddings, overrides and isolates of Unicode's bidirectional algorithm (U+202A–U+202E, U+2066–U+2069) and the marks U+200E, U+200F and U+061C. Each marker takes one column, as the character was counted, so the layout does not change.
+<a id="copy-and-paste-with-the-system-clipboard"></a>
 
-The marker is drawn even with `editor.renderControlCharacters` set to `false`, because a blank would hide the reordering. The painter replaces these characters in file names, search results and other text as it does control characters.
+TUI フロントエンドでは、`ctrl+c` および `ctrl+x` 実行時に内部クリップボードへの保持とあわせて OSC 52 シーケンス（コピー文字列を Base64 符号化したもの）を端末へ送出します。端末側が OSC 52 書き込みを許可していれば（kitty、foot、WezTerm、iTerm2、Windows Terminal、最新 xterm、`set -g set-clipboard on` 設定済みの tmux など）、SSH・コンテナ・WSL 越しのセッションでもローカル OS のクリップボードへコピーできます。
 
-### Invisible characters
+- `ctrl+v` は `deco` 内部クリップボードの内容を貼り付けます（OSC 52 によるクリップボード読み取りは多くの端末でセキュリティ上無効化されているため要求しません）。外部アプリケーションからコピーした文字列は端末側の貼り付け操作で入力してください。
+- 1 MiB を超えるコピー、または `"deco.clipboard.osc52": false` 設定時は OSC 52 を送出せず `deco` 内部のみに保持します。
+- GPU フロントエンドは現時点でシステムクリップボードと連携しておらず、エディタ内部クリップボードのみで動作します。
 
-The zero-width space (U+200B), the zero-width non-joiner and joiner (U+200C, U+200D), the word joiner and invisible operators (U+2060–U+2064), a byte order mark inside a line (U+FEFF), the soft hyphen (U+00AD) and U+180E have no visible form. With `editor.unicodeHighlight.invisibleCharacters` (default `true`, as in VS Code) each is drawn as the same `␦` marker; set to `false`, each is drawn as a blank.
+## 括弧の自動補完
 
-Neither setting writes the character itself. The layout gives every cluster at least one column, and a terminal draws these in none, so writing one would move the rest of the row one column left of the caret. A joiner *inside* a cluster, such as the U+200D in a family emoji or a ZWNJ after a letter, is part of that cluster and is drawn with it; only a joiner standing on its own is marked.
+<a id="auto-closing-brackets"></a>
 
-### Combining marks and other clusters
+`editor.autoClosingBrackets` は開き括弧や引用符の入力時に対応する閉じ記号を補完し、既存の閉じ記号の手前で同じ閉じ記号を入力した際に上書き通過 (type-over) します。
 
-Text is measured and drawn by extended grapheme cluster (UAX #29): what a reader sees as one character, even when it is several. A letter with a combining accent (`e` + U+0301), a kana with a voicing mark (`か` + U+3099), an Indic conjunct, a flag of two regional indicators, and an emoji joined with U+200D each take the columns of one character, are wrapped as one unit, and are passed over by one press of `left` or `right`. The caret, selections and wrapping all use the same measurement, so the caret stays on the character it is next to.
+![括弧と引用符の自動補完および閉じ記号の上書き通過](img/auto-closing-brackets.svg)
 
-A cluster's width is the width of the whole sequence: two columns for an East Asian wide character or an emoji, one otherwise. A terminal that draws an emoji sequence as its separate parts disagrees with this and shifts the rest of that row; the editor cannot detect how the terminal draws it.
-
-This is separate from surrogate pairs. A character outside the Basic Multilingual Plane, such as most emoji and CJK Extension B, is two UTF-16 code units; positions are converted at that boundary, as LSP requires, and such a character has always been one character to the caret.
-
-### What this does not cover
-
-Characters that look like others (`editor.unicodeHighlight.ambiguousCharacters` and `.nonBasicASCII` in VS Code) are not marked. The GPU frontend draws the same stand-ins, from the same frame.
-
-## Copy and paste with the system clipboard
-
-In the terminal, `ctrl+c` and `ctrl+x` also put the text on the system clipboard by writing an OSC 52 sequence to the terminal, so a copy in deco can be pasted in other applications. This works over SSH, in a container and under WSL, because the terminal emulator, not deco, sets the clipboard. The sequence is the one deliberate exception to the rule above: deco writes it itself, with the copied text base64-encoded, and never from a file's contents.
-
-- The terminal must allow programs to set the clipboard. iTerm2, kitty, foot, WezTerm, Windows Terminal and recent xterm do; tmux needs `set -g set-clipboard on`.
-- `ctrl+v` pastes deco's own copy of the last text copied in deco. Reading the clipboard through OSC 52 is disabled by default in most terminals, because any program writing to the terminal could then read it, so deco does not ask. Text copied in another application is pasted with the terminal's paste key, which delivers it as typed text.
-- A copy larger than 1 MiB stays inside deco.
-- `"deco.clipboard.osc52": false` keeps copies inside deco, for a terminal that prints the sequence instead of acting on it.
-
-The GPU frontend does not use the system clipboard yet: copies stay inside deco, since a window has no terminal to send OSC 52 to.
-
-## Auto-closing brackets
-
-`editor.autoClosingBrackets` inserts the closing bracket or quote when you type the opening one, and types over an existing closer.
-
-![Typing a bracket, a quote, and typing the closers back over them](img/auto-closing-brackets.svg)
-
-| `editor.autoClosingBrackets` | Where a bracket closes itself |
+| `editor.autoClosingBrackets` | 自動補完を行う位置 |
 | --- | --- |
-| `never` | Nowhere |
-| `languageDefined` (default) | Before whitespace, the end of a line, or one of `;:.,=}])>` |
-| `beforeWhitespace` | Only before whitespace or the end of a line |
-| `always` | Wherever the caret is |
+| `never` | 補完しない |
+| `languageDefined` (既定) | カーソル直後が空白、行末、または `;:.,=}])>` のいずれかの場合 |
+| `beforeWhitespace` | カーソル直後が空白または行末の場合のみ |
+| `always` | 常に補完する |
 
-Each value defines *where* a bracket is closed. Closing in the middle of a word would turn `word` into `wo(r)rd`, so the default in VS Code and deco is conditional.
+言語ごとの対定義は以下の例外を持ちます。
 
-The pairs are defined per language, which is what `languageDefined` means. Two cases are notable:
+- **Rust・Nix**: `'` は Rust のライフタイム (`&'a str`) や Nix の識別子サフィックス (`pkgs'`) および `''` 複数行文字列で単独または 2 連で使用されるため、`'` の単体自動閉じを行いません。
+- **Markdown・HTML・XML**: 英文中のアポストロフィ入力を妨げないよう `'` の自動閉じを行いません。
+- **TypeScript・JavaScript**: テンプレートリテラル用のバッククォート `` ` `` を追加で補完します。
 
-- **Rust's `'` is a lifetime.** Closing it would turn `&'a str` into `&''a str`, so Rust has no apostrophe pair. rust-analyzer's language configuration omits it for the same reason.
-- **Markdown, HTML and XML have no apostrophe pair either.** Apostrophes in prose are more common there than quoted strings, and auto-closing would produce `don''t`.
+選択範囲を括弧で囲む `editor.autoSurround`、および Backspace で対を同時削除する `editor.autoClosingDelete` は未実装です。
 
-TypeScript and JavaScript add a backtick for template literals. All other languages use `()`, `[]`, `{}`, `""` and `''`.
+## マルチカーソル
 
-A quote both opens and closes, so **typing over an existing quote is tried first**. Typing `"` before a `"` moves past it instead of opening another pair.
+`ctrl+d` は未選択時にカーソル下の単語を選択し、以降の押下で同じ単語の次の出現位置にカーソルを追加します（大文字・小文字を区別し、ファイル末尾から先頭へ折り返します）。最初から選択範囲がある場合は単語境界を問わず選択文字列そのものを検索します。
 
-One keystroke is one undo step, so `ctrl+z` after `(` removes both brackets. With several cursors, either all cursors insert a pair or none do.
+![単語選択と次の一致箇所へのカーソル追加・同時入力](img/multi-cursor.svg)
 
-### What it deliberately does not do
-
-- **Surround a selection.** Typing `(` with text selected replaces the selection. Wrapping is controlled by `editor.autoSurround`, a separate setting that deco does not read. `ctrl+shift+a` surrounds a selection with comment delimiters.
-- **Remember which closers it inserted.** Typing `)` before any `)` types over it. VS Code types over only closers it inserted, which requires a per-document list invalidated by other edits. The behaviours differ only when both brackets were typed manually and a third closer is typed.
-- **Delete both halves on backspace.** That is `editor.autoClosingDelete`, which deco also does not read.
-
-## Multiple cursors
-
-`ctrl+d` has two behaviours, as in VS Code. The first press selects the word under the caret. Each later press adds a cursor at the next occurrence, wrapping at the end of the file and skipping occurrences that already have a cursor. When every occurrence is selected, deco reports it.
-
-![Selecting a word, adding a cursor at the next occurrence, and typing at both](img/multi-cursor.svg)
-
-| Key | Command | What it does |
+| キー | コマンド | 動作 |
 | --- | --- | --- |
-| `ctrl+d` | `editor.action.addSelectionToNextFindMatch` | Select the word, then add a cursor per occurrence |
-| `ctrl+shift+l` | `editor.action.selectHighlights` | A cursor on every occurrence at once |
-| `ctrl+k ctrl+d` | `editor.action.moveSelectionToNextFindMatch` | Skip this occurrence instead of adding to it |
-| `ctrl+alt+up` / `ctrl+alt+down` | `editor.action.insertCursorAbove` / `…Below` | A cursor on the line above or below |
-| `escape` | `removeSecondaryCursors` | Back to one cursor |
+| `ctrl+d` | `editor.action.addSelectionToNextFindMatch` | 単語選択後、次の一致箇所にカーソルを追加 |
+| `ctrl+shift+l` | `editor.action.selectHighlights` | すべての一致箇所に一括でカーソルを配置 |
+| `ctrl+k ctrl+d` | `editor.action.moveSelectionToNextFindMatch` | 現在の一致箇所をスキップして次へ移動 |
+| `ctrl+alt+up` / `ctrl+alt+down` | `editor.action.insertCursorAbove` / `editor.action.insertCursorBelow` | 上下の行にカーソルを追加 |
+| `escape` | `removeSecondaryCursors` | 単一カーソルに戻す |
 
-With a selection already made, `ctrl+d` searches for the **selected text** rather than a word, so selecting `oo` matches inside every `foo`. Matching is case-sensitive, so `FOO` does not match. (The find bar behaves differently; see [Find and replace](find-and-replace.md).)
+## 折り返し表示 (Word Wrap)
 
-`ctrl+shift+l` makes the **last** occurrence primary, so the view scrolls to the last occurrence before you type.
+<a id="word-wrap"></a>
 
-Expanding a bare caret expands **every** caret to its own word, as in VS Code. A caret with no word under it stays a caret rather than selecting whitespace, and existing selections are not changed.
+`editor.wordWrap` は長い行を画面右端で切り捨てずに折り返して表示します。`alt+z` (`editor.action.toggleWordWrap`) で現在のタブの折り返しを切り替えます（設定ファイルは書き換えず、再度押すと `[language]` 上書きを含む元の設定値に戻ります）。
 
-## Word wrap
+![折り返しの有効化と表示行単位のカーソル移動](img/word-wrap.svg)
 
-`editor.wordWrap` breaks long lines to fit the window instead of letting them run past the right edge. `alt+z` toggles wrapping for the current file.
-
-![A long line running off the edge, then wrapped, then walked with the arrow keys](img/word-wrap.svg)
-
-| Key | Command |
+| `editor.wordWrap` | 折り返し位置 |
 | --- | --- |
-| `alt+z` | `editor.action.toggleWordWrap` |
+| `"off"` (既定) | 折り返さない |
+| `"on"` | エディタ領域の幅 |
+| `"wordWrapColumn"` | `editor.wordWrapColumn` で指定した列 |
+| `"bounded"` | エディタ幅と `editor.wordWrapColumn` の狭い方 |
 
-| `editor.wordWrap` | Where it breaks |
-| --- | --- |
-| `"off"` (default) | Nowhere; a long line is cut off at the edge |
-| `"on"` | At the window's width |
-| `"wordWrapColumn"` | At `editor.wordWrapColumn`, whatever the window's width |
-| `"bounded"` | At whichever of those two is narrower |
+折り返しは行頭インデントを除いた空白の直後を優先し、空白を含まない長い文字列や日本語などの CJK テキストは表示幅の境界で折り返します（Unicode UAX #14 の行頭・行末禁則テーブルは外部依存を増やさないため含めていません）。折り返し有効時、`up` / `down` / `home` / `end` は論理行ではなく画面上の表示行単位で移動します。スクロール位置は「論理行番号＋行内オフセット」で保持するため、折り返しと描画の計算量は常にウィンドウの高さに比例します。
 
-`"bounded"` limits line length on a wide screen and still wraps at the window width in a narrow window.
+継続行のインデント量は `editor.wrappingIndent`（`none`、`same`［既定］、`indent`、`deepIndent`）で制御します。継続行インデントが画面幅の半分を超える場合は可読性確保のためインデントを省略します。
 
-The break is placed **after whitespace**, at the last break opportunity that fits, with two exceptions:
+![same、none、deepIndent の各継続行インデント表示](img/wrapping-indent.svg)
 
-- A space that would overflow does not force a break. It extends past the right edge, where it is not visible. Breaking before it would start the next row with a space that looks like indentation.
-- Whitespace before a row's first word is not a break opportunity. Otherwise an indented line could break immediately after its indent, leaving a row with only whitespace and starting the text at column zero, which hides the line's indentation depth.
+## UTF-16 座標系と rope バッファ
 
-A run with no whitespace breaks at the width. For code such as a URL or a base64 blob, any break position is arbitrary. For Chinese, Japanese and Korean, which do not put spaces between words, this is the correct behaviour. Full line breaking according to Unicode UAX #14, which for example prevents a closing bracket from starting a row, needs a table that deco does not include and would add a dependency for presentation only.
-
-### The arrow keys move by row
-
-With wrapping on, `down` moves one row, not one document line. Moving by line would skip all rows of the current line, which in prose can be most of a paragraph. `home` and `end` move to the ends of the *row*, with two exceptions: on a line's first row, `home` stops at the first non-whitespace character and then at column zero, and on a line's last row, `end` moves to the end of the line.
-
-For the same reason, the sticky column used by vertical motion is measured **within the row**. A column measured from the line's start would not correspond to the caret's screen position.
-
-`end` and `home` clear the sticky column, so a following `down` uses the new caret position.
-
-### What it costs
-
-The cost does not grow with the file size. The scroll position is stored as a document line plus an offset into it, rather than as a row count from the top of the file, which would require wrapping the whole file on every keystroke. Drawing and scrolling therefore cost time proportional to the window height. Finding the maximum scroll position has the same cost, because it walks backwards from the last line.
-
-### The continuation row keeps the line's indent
-
-`editor.wrappingIndent` sets the indentation of continuation rows. The default is `same`, as in VS Code, so a wrapped block of code keeps its visual structure.
-
-![The same wrapped line under same, none and deepIndent](img/wrapping-indent.svg)
-
-| `editor.wrappingIndent` | Where a continuation row starts |
-| --- | --- |
-| `none` | Column zero |
-| `same` (default) | As deep as the line's own indentation |
-| `indent` | One `editor.tabSize` deeper |
-| `deepIndent` | Two deeper |
-
-With `none`, the second row of a nested line starts at the same column as the surrounding unindented lines and can be misread as code. The deeper settings keep a wrapped row distinguishable from a separate statement.
-
-The indent is **dropped entirely**, not reduced, once it would take more than half the width. Otherwise a deeply nested line would wrap into a column only a few characters wide. A partial indent would not align with anything, so none is used.
-
-The indent affects the wrap itself: a row indented by four columns has four fewer columns for text, and its tab stops change. Vertical motion keeps the **screen** column, so `down` across two rows with different indents moves straight down. A goal column inside the indent moves the caret to the row's first character.
-
-### What is not there
-
-- **A wrap marker.** VS Code draws none either, but some editors mark the break. In deco, the blank gutter on a continuation row is the only indication.
-
-Pressing `alt+z` does not write the setting anywhere, because deco [does not write configuration files](configuration.md#colour-themes). The toggle applies per document, and therefore per tab, so turning it on for one Markdown file does not affect code in another tab. Pressing it twice restores the configured `editor.wordWrap` value, including a `[language]` override, rather than assuming `"on"`.
-
-## Positions are UTF-16 code units
-
-Every position in deco is a line and a UTF-16 code-unit offset, as in the Language Server Protocol and `vscode.Position`. The caret moves past an emoji in one press and backspace removes the whole emoji. Because the editor uses the same units as a language server, positions need no conversion.
-
-Text is stored in a rope, so an edit near the start of a large file costs the same as one near the end. Every edit is invertible, and the undo history stores the inverse edit rather than a copy of the document.
+`deco` 内部の文字位置はすべて LSP および `vscode.Position` と同一の「0 始まりの行番号＋UTF-16 コード単位オフセット」で表現します。これにより LSP サーバとの通信時に座標変換が不要となり、サロゲートペア文字でもカーソル移動・削除の整合性が保たれます。テキスト本体は rope データ構造に格納し、各編集は逆操作 (`Transaction`) として undo 履歴に記録されるため、巨大ファイルでもドキュメント全体の複製を行わずに高速な編集・undo が可能です。

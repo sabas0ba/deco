@@ -1,38 +1,31 @@
-# The mouse
+# マウス操作
 
-Both frontends take the mouse: the terminal frontend from the terminal, and the GPU frontend from the window. A click lands on what is drawn under it, because the position is looked up in the same layout the renderer draws (`deco_tui::mouse`).
+TUI フロントエンド（端末のマウスレポート経由）と GPU フロントエンド（ウィンドウイベント経由）の双方が同じセルレイアウト (`deco_tui::mouse`) に基づいてマウス入力を処理します。
 
-| Where | Press | Double / triple click | Drag | Wheel |
-| --- | --- | --- | --- | --- |
-| Text | Moves the caret; with shift, extends the selection | Selects the word / the line | Selects, by words or lines after a double or triple click; past the top or bottom it scrolls | Scrolls three rows a step without moving the caret |
-| Tab bar | Shows that tab | | | |
-| Tree | Selects the row: opens a file as a preview, keeping the keyboard in the tree, or opens and closes a folder | Opens the file and moves the keyboard to it | | Scrolls the tree |
-| Source-control view | Selects the file | Opens its diff | | |
-| Problems view | Opens the file at the problem | | | |
-| Terminal | Gives it the keyboard and starts a selection | | Selects text; `ctrl+shift+c` copies it | Scrolls the history |
-| Prompt list | Chooses the entry | | | |
+| 領域 | 左クリック | 中クリック | ダブル / トリプルクリック | ドラッグ | ホイール |
+| --- | --- | --- | --- | --- | --- |
+| エディタ本文 | カーソル移動（`shift` 併用で選択拡張） | — | 単語選択 / 行選択 | 選択範囲の拡張（上下端を超えると自動スクロール） | カーソル位置を保ったまま 3 行ずつスクロール |
+| タブバー | 対象タブへ切り替え | 対象タブを閉じる（未保存時は保護） | — | — | — |
+| ファイルツリー | ファイルの preview 表示 / フォルダの開閉 | — | ファイルを開いてエディタへフォーカス移動 | — | ツリーをスクロール |
+| Source Control ビュー | ファイル行を選択 | — | side-by-side diff を開く | — | 一覧をスクロール |
+| Problems ビュー | 該当ファイルの対象位置を開く | — | — | — | 一覧をスクロール |
+| 統合ターミナル | フォーカス移動・テキスト選択開始 | — | — | テキスト選択（`ctrl+shift+c` でコピー） | スクロールバック履歴をスクロール |
+| Prompt リスト（パレット / Quick Open 等） | 該当項目を確定 | — | — | — | 候補リストをスクロール |
 
-A press in a region gives that region the keyboard and closes an open prompt, as in VS Code. Clicking in the gutter puts the caret at the start of the line, and below the last line at the end of the document.
+各領域をクリックするとその領域へキーボードフォーカスが移り、開いていた prompt は閉じます。行番号 gutter のクリックは行頭、最終行より下の余白クリックはドキュメント末尾へカーソルを移動します。
 
-## Programs in the terminal
+## 統合ターミナル内プログラムへのマウス転送
 
-A program that asks for mouse events, such as `vim` with `set mouse=a`, `htop` or `less --mouse`, receives presses, releases, drags and the wheel over the terminal's screen, in the encoding it asked for: xterm's SGR form (mode 1006) or the original form (modes 1000, 1002 and 1003). Holding shift keeps the mouse for selecting text, as in xterm. A program that did not ask receives nothing, and the mouse selects and scrolls as above.
+統合ターミナル内で `vim` (`set mouse=a`)、`htop`、`less --mouse` などマウスイベントを要求するプログラムが動作している場合、ターミナル領域上のクリック・ドラッグ・ホイールはそのプログラムが要求した形式（xterm SGR mode 1006、または mode 1000 / 1002 / 1003）でプログラムへ転送されます。その状態でも `shift` を押しながら操作すると xterm と同様にエディタ側のターミナル文字列選択を行えます。
 
-The selection is cleared when the program writes to the screen, when the history scrolls and when the panel changes size, because the cells under it no longer hold what was selected. `workbench.action.terminal.copySelection` (`ctrl+shift+c`, `cmd+c` on macOS) is bound only while text is selected (`terminalTextSelected`), so the key reaches the shell otherwise.
+## TUI フロントエンドでの設定と復帰保証
 
-## In the terminal frontend
+端末側本来のマウス文字列選択を優先したい場合は、`settings.json` で `"deco.mouse": false` を設定すると起動時に端末のマウスキャプチャを行いません。マウス有効時も終了時および panic フックで必ず端末のマウスモードを解除してから終了します。
 
-With the mouse taken, the terminal's own selection usually needs shift held while dragging; the exact modifier depends on the terminal. `"deco.mouse": false` in `settings.json` leaves the mouse to the terminal instead, and takes effect when deco starts.
+## GPU フロントエンドでのウィンドウ外ドラッグ
 
-deco gives the mouse back with the rest of the terminal when it exits, including when it stops on an internal error: the release build aborts on a panic, and a panic hook restores the terminal before the message is printed.
+ドラッグ中またはボタン解放時にポインタがウィンドウ境界外へ出た場合、最も近い端のセル座標にクランプして処理するため、画面端を超えるテキスト選択やターミナル内プログラムへのリリース通知が途切れません。
 
-## In the GPU frontend
+## 現在の制約
 
-A drag or a release with the pointer outside the window, or in the strip past the last whole column or row, is taken at the nearest cell on the grid's edge, as a terminal reports it. A drag that leaves the text therefore keeps selecting, and a program in the terminal receives the release of a press it was sent. A press, a move or the wheel there is ignored.
-
-## Not built yet
-
-- No context menu, and no drag of a tab or a file.
-- No hover from the mouse: a language server's hover is still `ctrl+k ctrl+i`.
-- A click does not add a cursor; `alt+click` places the caret as a plain click does.
-- The GPU frontend counts a double click by the same 400 ms interval as the terminal frontend, not by the system's setting.
+- 右クリックのコンテキストメニュー、タブやファイルのドラッグ移動、マウスホバーによる LSP hover 自動表示（`ctrl+k ctrl+i` を使用）、`alt+click` によるマルチカーソル追加は未実装です。
